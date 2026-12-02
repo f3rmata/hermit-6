@@ -61,6 +61,17 @@ SUITES['gapbs-bfs'] = ('run_gapbs_page_sweep.sh', dict(GAPBS_KERNEL='bfs', GAPBS
                                                        GAPBS_THREADS=8, BENCH_CPUS='0-7'))
 SUITES['gapbs-pr'] = ('run_gapbs_page_sweep.sh', dict(GAPBS_KERNEL='pr', GAPBS_TRIALS=4,
                                                       GAPBS_THREADS=8, BENCH_CPUS='0-7'))
+TIER1_APPS = Path.home()/'tier1-apps'
+TIER1_KERNELS = ('bc', 'sssp')
+TIER1_METRICS = {'faiss-ivf': ('qps', 'queries/s'), 'rocksdb-seek': ('ops_per_sec', 'ops/s'),
+                 'silo-ycsb': ('ops_per_sec', 'txns/s')}
+for _kernel in TIER1_KERNELS:
+    SUITES[f'gapbs-{_kernel}'] = ('run_gapbs_page_sweep.sh', dict(
+        GAPBS_KERNEL=_kernel, GAPBS_BIN=str(TIER1_APPS/'bin'/f'gapbs-{_kernel}'),
+        GAPBS_TRIALS=1 if _kernel == 'bc' else 2, GAPBS_BC_ITERS=1,
+        GAPBS_THREADS=8, LOCAL_RATIO_PCT=35, BENCH_CPUS='0-7'))
+for _suite in TIER1_METRICS:
+    SUITES[_suite] = (f'run_{_suite.split("-")[0]}_page_sweep.sh', dict(LOCAL_RATIO_PCT=35, BENCH_CPUS='0-7'))
 # Fault-path scalability: full scans with 4 and 16 threads, one per physical
 # core of socket 0, complementing anon-1t-full and anon-8t-full.
 for _threads in (4, 16):
@@ -123,7 +134,7 @@ def save_json(path, value):
 
 def snapshot_sources(destination):
     """Keep relative imports usable when running the archived workload scripts."""
-    paths = [p for p in RDMA.iterdir() if p.suffix in ('.sh', '.py', '.c', '.h')]
+    paths = [p for p in RDMA.iterdir() if p.suffix in ('.sh', '.py', '.c', '.cc', '.h', '.patch')]
     paths += [Path(__file__).resolve(), RDMA/'pebs/enable_pebs_pid.py',
               RDMA/'pebs/page_selection_metrics.py', RDMA/'pebs/matrix_metrics.py']
     for path in paths:
@@ -176,13 +187,14 @@ def plan(args):
     # None = preserve the kernel's current mask (historical behaviour).
     masks = policy_masks(args.policy_features) if getattr(args, 'policy_features', None) else [(None, None)]
     cases: list[tuple[str, int | None, int | None, int | None]] = [('off', None, 0, None)]
-    for period in args.periods:
-        cases.append((f'static-{period}', 0, period, None))
+    for period in ([] if getattr(args, 'off_only', False) else args.periods):
+        if not getattr(args, 'skip_static', False):
+            cases.append((f'static-{period}', 0, period, None))
         for label, mask in masks:
             cases.append((f'policy-{period}{policy_suffix(label)}', 1, period, mask))
     rng = random.Random(args.seed)
     rows = []
-    pages = args.pages if 4 in args.pages else [4, *args.pages]
+    pages = args.pages if 4 in args.pages or getattr(args, 'off_only', False) else [4, *args.pages]
     for repeat, suite, page in itertools.product(range(1, args.repeats+1), args.suites, pages):
         block = cases.copy() if page in args.pages else [cases[0]]
         rng.shuffle(block)
@@ -249,8 +261,20 @@ def environment(args):
         XGB_DATA_FILE=args.higgs, XGB_DATA_FORMAT='csv', XGB_NTHREAD=4, XGB_ROUNDS=30,
         XGB_EXPECTED_METRIC_MIN=0.80, XGB_EXPECTED_METRIC_MAX=0.85,
     ).items()})
+    if getattr(args, 'local_ratio', None) is not None:
+        env['LOCAL_RATIO_PCT'] = str(args.local_ratio)
     if any(s.startswith('gapbs-') for s in getattr(args, 'suites', ())):
-        env.update(GAPBS_DIR=str(args.gapbs), GAPBS_SCALE=str(args.gapbs_scale), GAPBS_DEGREE='16')
+        env.update(GAPBS_DIR=str(args.gapbs), GAPBS_DEGREE='16')
+        if all(s[6:] not in TIER1_KERNELS for s in args.suites if s.startswith('gapbs-')):
+            env['GAPBS_SCALE'] = '24'
+        if args.gapbs_scale is not None:
+            env['GAPBS_SCALE'] = str(args.gapbs_scale)
+    if 'faiss-ivf' in args.suites:
+        env.update(FAISS_PYTHON=str(args.faiss_python), FAISS_INDEX=str(args.faiss_index))
+    if 'rocksdb-seek' in args.suites:
+        env.update(ROCKSDB_BIN=str(args.rocksdb_bin), ROCKSDB_DB=str(args.rocksdb_db))
+    if 'silo-ycsb' in args.suites:
+        env['SILO_BIN'] = str(args.silo_bin)
     return env
 
 
@@ -286,6 +310,18 @@ def validate_results(folder, row):
     for key, value in record.items():
         if ('errors' in key or key == 'checksum_errors') and float(value) != 0:
             issues.append(f'{key}={value}')
+    suite = row['suite']
+    if suite in TIER1_METRICS or suite in ('gapbs-bc', 'gapbs-sssp'):
+        if record.get('checksum_errors') != '0':
+            issues.append('missing or failed checksum verification')
+        if suite in TIER1_METRICS:
+            for key in (TIER1_METRICS[suite][0], 'run_sec', 'read_avg_us', 'read_p95_us', 'read_p99_us'):
+                try:
+                    value = float(record[key])
+                    if not math.isfinite(value) or value <= 0:
+                        raise ValueError()
+                except (KeyError, ValueError):
+                    issues.append(f'missing or invalid {key}')
     if row['suite'] == 'ycsb':
         for key in ('read_ops', 'read_ok'):
             if float(record[key]) != 8192: issues.append(f'{key}={record[key]}, expected 8192')
@@ -332,6 +368,9 @@ def collect_measurement(folder, row, adc_csv=None) -> dict[str, Any]:
         metric, unit, duration = 'get_qps', 'GET/s', 'bench_sec'
     elif suite == 'ycsb':
         metric, unit, duration = 'throughput_ops', 'ops/s', 'run_sec'
+    elif suite in TIER1_METRICS:
+        metric, unit = TIER1_METRICS[suite]
+        duration = 'run_sec'
     elif suite.startswith('gapbs-'):
         metric, unit, duration = 'trials_per_sec', 'trials/s', 'trial_sec_total'
     else:
@@ -421,10 +460,13 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--output', type=Path, default=RDMA/'results'/'pebs'/time.strftime('%Y%m%d-%H%M%S-workloads'))
     ap.add_argument('--suites', nargs='+', choices=SUITES, default=DEFAULT_SUITES,
-                    help='default: the original seven; access-density (anon-1t-d*) and gapbs-* suites are opt-in')
+                    help='default: the original seven suites; Tier 1 and access-density suites are opt-in')
     ap.add_argument('--pages', nargs='+', type=int, choices=[4,16,32,64,128,256,512,1024,2048],
                     default=[4,16,32,64,128,256,512,1024,2048],
-                    help='maximum allocation sizes in KiB; smaller orders stay eligible; always includes a 4KiB/off reference')
+                    help='maximum allocation sizes in KiB; smaller orders stay eligible; sampled comparisons include a 4KiB/off reference')
+    cases = ap.add_mutually_exclusive_group()
+    cases.add_argument('--off-only', action='store_true', help='only off cells at the requested ceilings')
+    cases.add_argument('--skip-static', action='store_true', help='compare only off and policy cells')
     ap.add_argument('--periods', nargs='+', type=int, default=[19997,1999,199])
     ap.add_argument('--store-period', type=int, default=1500003)
     ap.add_argument('--repeats', type=int, default=3)
@@ -436,7 +478,14 @@ def main():
     ap.add_argument('--port', type=int, default=6399)
     ap.add_argument('--gapbs', default=str(Path.home()/'pebs-apps-20261031/gapbs-1.5'),
                     help='GAPBS checkout (src/ is compiled with gapbs_hermit_hook.h)')
-    ap.add_argument('--gapbs-scale', type=int, default=24, help='Kronecker graph scale (2^scale vertices)')
+    ap.add_argument('--gapbs-scale', type=int, help='Kronecker graph scale (default 22 for Tier 1, otherwise 24)')
+    ap.add_argument('--faiss-python', type=Path, default=TIER1_APPS/'faiss-venv/bin/python3')
+    ap.add_argument('--faiss-index', type=Path, default=TIER1_APPS/'data/faiss-ivf.index')
+    ap.add_argument('--rocksdb-bin', type=Path, default=TIER1_APPS/'bin/rocksdb_hermit_bench')
+    ap.add_argument('--rocksdb-db', type=Path, default=TIER1_APPS/'data/rocksdb-db')
+    ap.add_argument('--silo-bin', type=Path, default=TIER1_APPS/'bin/silo-dbtest')
+    ap.add_argument('--local-ratio', type=int, default=None,
+                    help='override LOCAL_RATIO_PCT (1-99) for all selected suites')
     ap.add_argument('--policy-features', nargs='+', default=None,
                     help='policy_features ablations for policy cells: preset names (default, no-pebs, '
                          'no-batch, medium-on), raw masks (0xa1) or comma-separated lists; omitted '
@@ -447,7 +496,8 @@ def main():
     args = ap.parse_args()
     if min(args.periods+[args.store_period,args.repeats,args.timeout]) < 1:
         ap.error('periods, repeats and timeout must be positive')
-    if not 10 <= args.gapbs_scale <= 30: ap.error('--gapbs-scale must be in [10, 30]')
+    if args.gapbs_scale is not None and not 10 <= args.gapbs_scale <= 30: ap.error('--gapbs-scale must be in [10, 30]')
+    if args.local_ratio is not None and not 1 <= args.local_ratio <= 99: ap.error('--local-ratio must be in [1, 99]')
     if args.policy_features:
         try:
             policy_masks(args.policy_features)
@@ -495,9 +545,18 @@ def main():
             ap.error(f'cannot bind 127.0.0.1:{args.port} for redis: {exc}')
     if 'ycsb' in args.suites and not executable(args.ycsb): ap.error(f'missing executable {args.ycsb}')
     if any(s.startswith('gapbs-') for s in args.suites):
-        for name in ('bfs.cc', 'pr.cc', 'benchmark.h'):
+        for name in ['benchmark.h', *(s[6:] + '.cc' for s in args.suites if s.startswith('gapbs-'))]:
             if not (Path(args.gapbs)/'src'/name).is_file(): ap.error(f'missing GAPBS source: {Path(args.gapbs)/"src"/name}')
         if not shutil.which('g++'): ap.error('missing g++ for the GAPBS build')
+    for suite, binary in [('faiss-ivf', args.faiss_python), ('rocksdb-seek', args.rocksdb_bin),
+                          ('silo-ycsb', args.silo_bin)]:
+        if suite in args.suites and not executable(binary):
+            ap.error(f'missing executable {binary} for {suite}')
+    if 'faiss-ivf' in args.suites:
+        if not args.faiss_index.is_file(): ap.error(f'missing prepared FAISS index {args.faiss_index}')
+        command([args.faiss_python, '-c', 'import faiss, numpy'])
+    if 'rocksdb-seek' in args.suites and not (args.rocksdb_db/'hermit-layout').is_file():
+        ap.error(f'missing prepared RocksDB dataset {args.rocksdb_db}')
     if 'xgboost' in args.suites:
         if not Path(args.higgs).is_file(): ap.error(f'missing HIGGS CSV: {args.higgs}')
         try:
@@ -574,6 +633,10 @@ def main():
                 PAGE_SIZES_KB=str(row['page_kb']), RESULT_DIR=str(folder.resolve()/'results'),
                 RUN_ID=name, PEBS_CGROUP=str(cg), PEBS_BENCH_MODE=row['case'],
                 PEBS_MATRIX_ADC=str(int(args.adc)))
+            if args.local_ratio is not None:
+                case_env['LOCAL_RATIO_PCT'] = str(args.local_ratio)
+            if row['suite'].startswith('gapbs-'):
+                case_env.setdefault('GAPBS_SCALE', '22' if row['suite'][6:] in TIER1_KERNELS else '24')
             save_json(folder/'case.json',row | {'environment':case_env, 'memory_policy':MEMORY_POLICY,
                                                'page_policy':PAGE_POLICY, 'adc':args.adc})
             start=time.monotonic()

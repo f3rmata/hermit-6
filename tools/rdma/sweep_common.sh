@@ -159,7 +159,7 @@ benchmark_memory_limit_mb() {
     [[ "$MEMORY_LIMIT_MB" =~ ^[1-9][0-9]*$ ]] || rdma_die "MEMORY_LIMIT_MB must be a positive integer"
     printf '%s\n' "$MEMORY_LIMIT_MB"
   else
-    max_int 256 "$((resident * ratio / 100))"
+    max_int "${3:-256}" "$((resident * ratio / 100))"
   fi
 }
 

@@ -190,15 +190,14 @@ def test_folio_selection():
     end = source.index('#else /* !CONFIG_TRANSPARENT_HUGEPAGE */', start)
     functions = source[start:end]
     start = source.index('static unsigned long hermit_swapin_orders(')
-    end = source.index('\n#endif\n\n#ifdef CONFIG_HERMIT\nstatic int hermit_direct_swapin(',
-                        start)
+    end = source.index('\n}\n#endif', source.index('static bool hermit_swapin_folio(', start)) + 2
     functions += '#define CONFIG_TRANSPARENT_HUGEPAGE 1\n' + source[start:end] + '\n'
     page_io = (root / 'linux-stable/mm/page_io.c').read_text()
     start = page_io.index('int hermit_swapout_order(')
     end = page_io.index('static bool hermit_swap_write_folio', start)
     functions += page_io[start:end]
     backend = (root / 'linux-stable/mm/hermit_backend.c').read_text()
-    start = backend.index('static int hermit_io_offset_locked(')
+    start = backend.index('enum hermit_lookup_mode {')
     end = backend.index('void hermit_backend_account(', start)
     functions = backend[start:end] + functions
     harness = r'''
@@ -208,6 +207,8 @@ def test_folio_selection():
 #include <stddef.h>
 #include <stdio.h>
 #define CONFIG_HERMIT 1
+#define CONFIG_MEMCG 1
+#define CONFIG_TRANSPARENT_HUGEPAGE 1
 #define PMD_ORDER 9
 #define PAGE_SHIFT 12
 #define PAGE_SIZE 4096UL
@@ -239,6 +240,25 @@ struct vm_fault {
 struct folio { unsigned int order; };
 static unsigned long wr_mask, enabled_orders, alloc_fail, charge_fail;
 static unsigned int extent, valid_order, allocs, frees;
+static unsigned long reserve_gate_pages, margin;
+static bool joint_on;
+static unsigned int joint_cap;
+static bool joint_enabled(void) { return joint_on; }
+static unsigned long joint_orders(struct vm_fault *vmf, swp_entry_t entry,
+                                  unsigned long orders, unsigned long reserve,
+                                  unsigned int *explore)
+{
+    (void)vmf; (void)entry; assert(reserve && !*explore);
+    return orders & (BIT(joint_cap+1)-1);
+}
+static void joint_explored(struct folio *f) { (void)f; assert(0); }
+enum { CANDIDATES, REJECTED, CHARGED };
+static unsigned int gate_counts[10][3];
+#define READ_ONCE(x) (x)
+static void hermit_residency_count(unsigned int k, int stat) { gate_counts[k][stat]++; }
+static bool hermit_reserve_reject(struct mm_struct *mm, swp_entry_t entry, unsigned int k,
+                                  unsigned long reserve)
+{ (void)mm; (void)entry; return k && (margin < reserve || margin - reserve < BIT(k)); }
 static bool uffd, zswap, map_fail;
 static unsigned int pte_maps, gfp_orders;
 static gfp_t last_gfp;
@@ -247,18 +267,29 @@ static unsigned int hermit_policy_medium_min_order(void) { return min_order; }
 static unsigned int medium_extent_fallbacks, policy_calls;
 static enum swapin_extent last_reason;
 static unsigned int zeromap_limit = 512, cache_limit = 512;
-static struct hermit_remote_page {
-    unsigned long offset, generation;
-    bool valid;
-} remote_pages[512];
-static unsigned long hermit_remote_generation = 1, hermit_remote_boundary = 0x200000;
-static int hermit_remote_entries;
-struct hermit_io { swp_entry_t entry; unsigned int folio_order; unsigned long remote_offset; };
+#define HERMIT_CLUSTER_PAGES 512U
+#define HERMIT_SLOT_VALID 128U
 #define EXPORT_SYMBOL_GPL(name)
-#define xa_lock(xa) assert(!(*(xa))++)
-#define xa_unlock(xa) assert((*(xa))-- == 1)
-static struct hermit_remote_page *xa_load(int *xa, unsigned long key)
-{ assert(*xa == 1 && key >= 1024 && key < 1536); return &remote_pages[key - 1024]; }
+#define min(a,b) ((a) < (b) ? (a) : (b))
+typedef unsigned char u8;
+struct hermit_io { swp_entry_t entry; unsigned int folio_order; unsigned long remote_offset; };
+static struct hermit_remote_cluster {
+    spinlock_t lock;
+    unsigned long offset[512], generation[512];
+    u8 state[512];
+} cluster;
+static struct hermit_pool { unsigned long generation, boundary; }
+    pool = { 1, 0x200000 }, *hermit_pool = &pool;
+static int rcu_depth, acquisitions;
+#define rcu_dereference(p) (assert(rcu_depth), (p))
+#define rcu_read_lock() (++rcu_depth)
+#define rcu_read_unlock() assert(rcu_depth-- == 1)
+#define spin_lock(p) do { assert(rcu_depth && !(*(p))++); acquisitions++; } while (0)
+#define spin_unlock(p) assert((*(p))-- == 1)
+static unsigned long hermit_cluster_key(swp_entry_t e) { return e.val >> PMD_ORDER; }
+static unsigned int hermit_slot(swp_entry_t e) { return e.val & 511; }
+static struct hermit_remote_cluster *hermit_lookup(unsigned long key)
+{ assert(rcu_depth); return key == 2 ? &cluster : NULL; }
 static swp_entry_t hermit_entry_offset(swp_entry_t entry, unsigned int i)
 { return (swp_entry_t){ entry.val + i }; }
 static int policy_order = -1;
@@ -375,6 +406,18 @@ static void medium_alloc_tests(void)
     f = alloc_swap_folio(&vmf);
     assert(f && f->order == 9 && pte_maps == 1 && !medium_used[2]);
     assert(!(last_gfp & __GFP_NORETRY) && (last_gfp & __GFP_DIRECT_RECLAIM));
+    reserve_gate_pages = 512; margin = 512 + 16;
+    check(4);
+    assert(gate_counts[9][CANDIDATES] == 1 && gate_counts[9][REJECTED] == 1);
+    assert(gate_counts[4][CHARGED] == 1 && !gate_counts[4][REJECTED]);
+    margin = 0;
+    check(0);
+    reserve_gate_pages = 0;
+    joint_on=true; joint_cap=0;
+    f=alloc_swap_folio(&vmf); assert(f && f->order==0);
+    joint_cap=4;
+    f=alloc_swap_folio(&vmf); assert(f && f->order==4);
+    joint_on=false;
     /* A failed charge at the hinted order walks down to the next one. */
     vmf.hermit_folio_order = 4; medium_used[3] = 0;
     charge_fail = BIT(4);
@@ -444,20 +487,20 @@ static void medium_decision_tests(void)
     map_fail = false;
     /* Retain the first candidate's reason even if smaller orders fail later
      * in the check. A successful lower order is not an extent fallback. */
-    zeromap_limit = 8; remote_pages[1].offset++;
+    zeromap_limit = 8; cluster.offset[1]++;
     assert(!hermit_swapin_folio(&vmf) && last_reason == SWAPIN_EXTENT_CACHE);
-    remote_pages[1].offset--;
+    cluster.offset[1]--;
     assert(hermit_swapin_folio(&vmf) && vmf.hermit_folio_order == 3);
     assert(medium_extent_fallbacks == 3);
     zeromap_limit = 512; cache_limit = 1;
     assert(!hermit_swapin_folio(&vmf) && last_reason == SWAPIN_EXTENT_CACHE);
-    cache_limit = 512; remote_pages[1].valid = false;
+    cache_limit = 512; cluster.state[1] = 1;
     assert(!hermit_swapin_folio(&vmf) && last_reason == SWAPIN_EXTENT_REMOTE);
-    remote_pages[1].valid = true; remote_pages[1].offset++;
+    cluster.state[1] = HERMIT_SLOT_VALID | 1; cluster.offset[1]++;
     assert(!hermit_swapin_folio(&vmf) && last_reason == SWAPIN_EXTENT_REMOTE);
     vmf.orig_pte++;
     assert(!hermit_swapin_folio(&vmf) && last_reason == SWAPIN_EXTENT_ALIGN);
-    vmf.orig_pte--; remote_pages[1].offset--;
+    vmf.orig_pte--; cluster.offset[1]--;
     /* No eligible order below the hint never reached an extent check. */
     enabled_orders = BIT(7);
     assert(!hermit_swapin_folio(&vmf) && last_reason == SWAPIN_EXTENT_NO_ORDER);
@@ -478,7 +521,7 @@ static void remote_boundary_tests(void)
 
     for (unsigned int n = 0; n < 4; n++) {
         for (unsigned int i = 0; i < 16; i++)
-            remote_pages[i].offset = starts[n] + i;
+            cluster.offset[i] = starts[n] + i;
         bool fits = n >= 2; /* exact end and exact start of a chunk */
         assert(swapin_thp_check(&vmf, ptes, 16) ==
                (fits ? SWAPIN_EXTENT_OK : SWAPIN_EXTENT_REMOTE));
@@ -487,19 +530,29 @@ static void remote_boundary_tests(void)
         assert(hermit_backend_swapin_extent(io.entry, 0));
         assert(hermit_backend_range_remote(io.entry, 4));
     }
-    remote_pages[0].generation--;
+    acquisitions = 0;
+    assert(hermit_backend_range_remote((swp_entry_t){1024}, 9));
+    assert(acquisitions == 1);
+    assert(!hermit_backend_range_remote((swp_entry_t){2048}, 9));
+    assert(hermit_backend_swapin_extent((swp_entry_t){2048}, 9));
+    assert(acquisitions == 1);
+    assert(!hermit_backend_swapin_extent((swp_entry_t){1023}, 2));
+    assert(!hermit_backend_swapin_extent((swp_entry_t){1535}, 2));
+    cluster.generation[0]--;
     assert(!hermit_backend_swapin_extent(io.entry, 4));
     assert(hermit_backend_range_remote(io.entry, 4)); /* still remote-only */
-    for (unsigned int i = 0; i < 16; i++) remote_pages[i].valid = false;
+    for (unsigned int i = 0; i < 16; i++) cluster.state[i] = 1;
     assert(hermit_backend_swapin_extent(io.entry, 4)); /* wholly local */
-    remote_pages[15].valid = true;
+    cluster.state[15] = HERMIT_SLOT_VALID | 1;
     assert(!hermit_backend_swapin_extent(io.entry, 4)); /* local first, remote last */
 }
 int main(void)
 {
     for (int i = 0; i < 512; i++) {
         ptes[i] = 1024 + i;
-        remote_pages[i] = (struct hermit_remote_page){ i, hermit_remote_generation, true };
+        cluster.offset[i] = i;
+        cluster.generation[i] = pool.generation;
+        cluster.state[i] = HERMIT_SLOT_VALID | 1;
     }
     wr_mask = 0x3fd; enabled_orders = 0x3fc;
     extent = valid_order = 9;
@@ -2857,3 +2910,275 @@ if __name__ == '__main__':
     test_split_select()
     test_heat_decay()
     test_split_gates()
+
+
+def test_residency_install_and_harvest():
+    """Run the production probe with a software PTE table, including a hole."""
+    root = Path(__file__).resolve().parents[3] / 'linux-stable/mm'
+    source = (root / 'hermit_residency.c').read_text()
+    header = (root / 'hermit_residency.h').read_text()
+    stats = header[header.index('enum residency_stat'):header.index('#ifdef CONFIG_HERMIT')]
+    code = r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+#define PAGE_SIZE 4096UL
+#define PAGE_SHIFT 12
+#define BIT_ULL(k) (1ULL << (k))
+#define BIT(k) (1UL << (k))
+#define READ_ONCE(x) (x)
+#define ALIGN_DOWN(a,b) ((a)&~((b)-1))
+#define min(a,b) ((a)<(b)?(a):(b))
+#define PG_hermit_residency 17
+struct mm_struct {};
+struct vm_area_struct { unsigned long vm_start, vm_end; };
+struct page { struct { unsigned long f; } flags; };
+struct folio { struct page page[2]; unsigned int order, maps; };
+typedef unsigned long pte_t;
+static int residency_probe_mode, probe_shift;
+static long counts[10][NR_RESIDENCY_STATS];
+static unsigned int folio_order(struct folio *f) { return f->order; }
+static bool folio_test_anon(struct folio *f) { (void)f; return true; }
+static unsigned int folio_nr_pages(struct folio *f) { return BIT(f->order); }
+static unsigned int folio_mapcount(struct folio *f) { return f->maps; }
+static struct page *folio_page(struct folio *f, int i) { assert(i==1); return &f->page[i]; }
+static unsigned long folio_pfn(struct folio *f) { (void)f; return 4096; }
+static unsigned int get_random_u32(void) { return 1; }
+static int test_and_set_bit(int n, unsigned long *p) { int prev=!!(*p & BIT(n)); *p|=BIT(n); return prev; }
+static int test_and_clear_bit(int n, unsigned long *p) { int prev=!!(*p & BIT(n)); *p&=~BIT(n); return prev; }
+static void hermit_residency_count(unsigned int k,int c) { counts[k][c]++; }
+static void atomic64_add(long n,long *p) { *p+=n; }
+#define pte_mkold(p) ((p)&~2UL)
+#define pte_mkyoung(p) ((p)|2UL)
+#define pte_advance_pfn(p,i) ((p)+(i)*PAGE_SIZE)
+#define ptep_get(p) (*(p))
+#define pte_present(p) ((p)&1)
+#define pte_young(p) ((p)&2)
+#define pte_dirty(p) ((p)&4)
+#define pte_special(p) ((p)&8)
+#define pte_pfn(p) ((p)>>12)
+#define pmd_addr_end(a,b) min(ALIGN_DOWN(a,512*PAGE_SIZE)+512*PAGE_SIZE,b)
+static void set_ptes(struct mm_struct *mm,unsigned long addr,pte_t *p,pte_t v,unsigned int n)
+{ (void)mm; (void)addr; assert(n); for(unsigned int i=0;i<n;i++) p[i]=pte_advance_pfn(v,i); }
+'''
+    rmap = (root / 'rmap.c').read_text()
+    early = rmap[rmap.index('void joint_harvest('):].split('#endif', 1)[0]
+    code += r'''
+#define PG_joint_sample 19
+static unsigned int early_calls, early_nr, early_young;
+static void joint_record(struct folio *f, unsigned int nr, unsigned int young)
+{ (void)f; early_calls++; early_nr=nr; early_young=young; }
+'''
+    cases = r'''
+int main(void)
+{
+    struct folio f={.order=9,.maps=512};
+    struct vm_area_struct vma={0,512*PAGE_SIZE};
+    pte_t p[512], base=(folio_pfn(&f)<<12) | 0x323;
+    residency_probe_mode=3;
+    assert(!hermit_probe_install(&f,NULL,0,p,base,100,512,true));
+    assert(counts[9][WRITE_FAULT_SKIPPED]==1 && !counts[9][SAMPLED]);
+    unsigned int starts[]={511,0,173,301,1};
+    for(unsigned int j=0;j<5;j++){
+        unsigned int idx=starts[j];
+        assert(hermit_probe_install(&f,NULL,0,p,base,idx,512,false));
+        for(unsigned int i=0;i<512;i++)
+            assert(p[i]==pte_advance_pfn(i==idx?base:pte_mkold(base),i));
+        if(j==1) { p[0]|=4; p[1]|=4; p[511]|=4; }
+        if(j==2) for(unsigned int i=0;i<512;i++) p[i]|=4;
+        if(j==3) p[0]=0;
+        if(j==4) vma.vm_start=PAGE_SIZE;
+        hermit_probe_harvest(&f,&vma,idx*PAGE_SIZE,p+idx);
+        hermit_probe_harvest(&f,&vma,idx*PAGE_SIZE,p+idx);
+    }
+    long *c=counts[9];
+    assert(c[SAMPLED]==5 && c[HARVESTED]==3 && c[LOST_MAPPING]==2);
+    assert(c[TOTAL_SUBPAGES]==3*512 && c[YOUNG_SUBPAGES]==3 && c[UTIL_0]==3);
+    assert(c[PARTIAL_DIRTY]==1 && c[PARTIAL_CLEAN_BYTES]==509*PAGE_SIZE && c[DIRTY_RUNS]==2);
+    assert(c[ALL_CLEAN]==1 && c[CLEAN_BYTES]==512*PAGE_SIZE && c[FULL_DIRTY]==1);
+    /* Enter from the middle of a 64-PTE look-around. Count all 512 PTEs,
+       even those beyond the neighbor scan, exactly once before aging. */
+    vma.vm_start=0;
+    for(unsigned int i=0;i<512;i++)
+        p[i]=pte_advance_pfn(pte_mkold(base),i);
+    p[3]|=2; p[490]|=2;
+    test_and_set_bit(PG_joint_sample,&f.page[1].flags.f);
+    joint_harvest(&f,&vma,3*PAGE_SIZE,p+3);
+    p[3]&=~2UL;
+    joint_harvest(&f,&vma,490*PAGE_SIZE,p+490);
+    assert(early_calls==1 && early_nr==512 && early_young==2);
+    p[499]=0;
+    test_and_set_bit(PG_joint_sample,&f.page[1].flags.f);
+    joint_harvest(&f,&vma,490*PAGE_SIZE,p+490);
+    assert(early_calls==1 && !(f.page[1].flags.f & BIT(PG_joint_sample)));
+    return 0;
+}
+'''
+    with tempfile.TemporaryDirectory() as tmp:
+        binary = Path(tmp) / 'probe'
+        subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu11', '-x', 'c', '-',
+                        '-o', str(binary)], input=stats + code +
+                       source[source.index('bool hermit_probe_install('):] + early + cases,
+                       text=True, check=True)
+        subprocess.run([str(binary)], check=True)
+
+
+def test_reserve_real_ancestor_margin():
+    root = Path(__file__).resolve().parents[3] / 'linux-stable/mm'
+    source = (root / 'memcontrol.c').read_text()
+    function = source[source.index('bool hermit_reserve_reject('):].split('#endif', 1)[0]
+    harness = r'''
+#include <stdbool.h>
+#include <limits.h>
+#include <assert.h>
+#define READ_ONCE(x) (x)
+#define BIT(n) (1UL << (n))
+#define PAGE_COUNTER_MAX LONG_MAX
+typedef unsigned long swp_entry_t;
+struct page_counter { unsigned long max, usage; struct page_counter *parent; };
+struct mem_cgroup {int css; struct page_counter memory;};
+struct mm_struct {};
+static struct mem_cgroup leaf;
+static int refs;
+static bool mem_cgroup_disabled(void) {return false;}
+static struct mem_cgroup *swapin_charge_target(struct mm_struct *mm, swp_entry_t entry)
+{ (void)mm; assert(entry==19); refs++; return &leaf; }
+static unsigned long page_counter_read(struct page_counter *p) { return p->usage; }
+static void css_put(int *css) { assert(css==&leaf.css && refs--==1); }
+'''
+    cases = r'''
+int main(void){
+    struct page_counter root={.max=PAGE_COUNTER_MAX}, mid={.max=1024,.parent=&root};
+    leaf.memory=(struct page_counter){.max=PAGE_COUNTER_MAX,.parent=&mid};
+    assert(!hermit_reserve_reject(0,19,9,512));
+    mid.usage=1;
+    assert(hermit_reserve_reject(0,19,9,512));
+    assert(!hermit_reserve_reject(0,19,8,512));
+    mid.usage=1025;
+    assert(hermit_reserve_reject(0,19,2,ULONG_MAX));
+    assert(!hermit_reserve_reject(0,0,0,ULONG_MAX));
+    assert(!hermit_reserve_reject(0,0,9,0) && !refs);
+}
+'''
+    with tempfile.TemporaryDirectory() as tmp:
+        binary = Path(tmp) / 'margin'
+        subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu11', '-x', 'c', '-',
+                        '-o', str(binary)], input=harness + function + cases,
+                       text=True, check=True)
+        subprocess.run([str(binary)], check=True)
+
+
+def test_joint_window_hysteresis():
+    """Replay sparse, dense, mixed and contended windows through the production FSM."""
+    source = (Path(__file__).resolve().parents[3] / 'linux-stable/mm/memcontrol.c').read_text()
+    state = source[source.index('struct joint_state {'):].split('\n};', 1)[0] + '\n};\n'
+    tick = source[source.index('static void joint_tick('):source.index('unsigned long joint_orders(')]
+    prelude = r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+typedef uint64_t u64;
+typedef uint32_t u32;
+typedef int atomic_t;
+typedef int64_t atomic64_t;
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x,v) ((x)=(v))
+#define min(a,b) ((a)<(b)?(a):(b))
+#define max_t(t,a,b) ((t)(a)>(t)(b)?(t)(a):(t)(b))
+#define div64_u64(a,b) ((a)/(b))
+#define GENMASK(a,b) (((1UL<<((a)+1))-1)&~((1UL<<(b))-1))
+#define MEMCG_MAX 0
+#define atomic64_read(x) (*(x))
+#define atomic_long_read(x) (*(x))
+#define atomic_set_release(x,v) (*(x)=(v))
+#define msecs_to_jiffies(x) (x)
+#define time_before(a,b) ((long)((a)-(b))<0)
+static unsigned long jiffies;
+struct mem_cgroup { unsigned int hermit_order_cap; unsigned long memory_events[1]; };
+static int atomic_cmpxchg_acquire(int *p, int expected, int value) {
+    int old=*p; if(old==expected) *p=value; return old;
+}
+'''
+    cases = r'''
+int main(void) {
+    struct mem_cgroup cg = {.hermit_order_cap=9};
+    struct joint_state s = {0};
+    s.packed[9] = (4ULL<<32) + 4;
+    joint_tick(&cg,&s);
+    assert(cg.hermit_order_cap==6 && s.switches==1 && s.rho[9]==19);
+    /* Mixed observations stay within the hysteresis band. */
+    for(int i=0;i<8;i++){
+        jiffies+=250; s.packed[6]+=(4ULL<<32)+128;
+        joint_tick(&cg,&s);
+        assert(cg.hermit_order_cap==6 && s.switches==1);
+    }
+    /* Three dense windows cannot trigger expansion. Calls inside one
+       window must never advance the streak. */
+    for(int i=0;i<4;i++){
+        jiffies+=250; s.packed[7]+=(4ULL<<32)+512;
+        joint_tick(&cg,&s); joint_tick(&cg,&s);
+        assert(cg.hermit_order_cap==(i==3?7U:6U));
+    }
+    /* Busy writer leaves the caller's cap and deadline untouched. */
+    jiffies+=250; s.updating=1; s.packed[2]+=(4ULL<<32)+4;
+    joint_tick(&cg,&s); assert(cg.hermit_order_cap==7);
+    s.updating=0; joint_tick(&cg,&s); assert(cg.hermit_order_cap==0);
+    for(int i=0;i<4;i++){
+        jiffies+=250; s.packed[2]+=(4ULL<<32)+16;
+        joint_tick(&cg,&s);
+    }
+    assert(cg.hermit_order_cap==2);
+    return 0;
+}
+'''
+    with tempfile.TemporaryDirectory() as tmp:
+        binary = Path(tmp) / 'joint-window'
+        subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu11', '-x', 'c', '-',
+                        '-o', str(binary)], input=prelude + state + tick + cases,
+                       text=True, check=True)
+        subprocess.run([str(binary)], check=True)
+
+
+def test_retain_pool_hysteresis():
+    """Exercise both strict watermarks and fractional pool occupancy."""
+    root = Path(__file__).resolve().parents[3]
+    source = (root / 'linux-stable/mm/hermit_backend.c').read_text()
+    start = source.index('static bool retain_pool_admit(')
+    end = source.index('\nbool hermit_retain_admit(', start)
+    program = '''#include <stdbool.h>
+#include <assert.h>
+typedef unsigned int u32;
+''' + source[start:end] + '''
+int main(void)
+{
+    assert(!retain_pool_admit(0, 0, 70, 80, false));
+    assert(retain_pool_admit(800, 1000, 70, 80, false));
+    assert(!retain_pool_admit(801, 1000, 70, 80, false));
+    assert(!retain_pool_admit(700, 1000, 70, 80, true));
+    assert(retain_pool_admit(699, 1000, 70, 80, true));
+    assert(retain_pool_admit(0, 1000, 0, 1, true));
+    assert(!retain_pool_admit(11, 1000, 0, 1, false));
+}
+'''
+    with tempfile.TemporaryDirectory() as tmp:
+        binary = Path(tmp) / 'hysteresis'
+        subprocess.run([os.environ.get('CC', 'cc'), '-Wall', '-Werror', '-x', 'c',
+                        '-', '-o', str(binary)], input=program, text=True, check=True)
+        subprocess.run([binary], check=True)
+
+
+def test_retain_publish_order():
+    root = Path(__file__).resolve().parents[3]
+    fault = (root / 'linux-stable/mm/memory.c').read_text().split(
+        'vm_fault_t do_swap_page(struct vm_fault *vmf)', 1)[1]
+    steps = ['swapcache_prepare(', 'hermit_backend_readable_extent(',
+             'err = hermit_direct_swapin(', 'folio->private = NULL',
+             '!pte_same(ptep_get(vmf->pte), vmf->orig_pte)))\n\t\tgoto out_nomap',
+             'swap_pte_batch(folio_ptep', 'hermit_retain_commit(',
+             'arch_swap_restore(', 'swap_free_nr(', 'folio_add_new_anon_rmap_ptes(',
+             'swap_cache_add_folio(', 'need_clear_cache = false;',
+             'hermit_retain_publish(', 'if (retained_hit ||', '!joint_install(', 'set_ptes(']
+    position = 0
+    for step in steps:
+        position = fault.index(step, position) + len(step)
+    assert 'folio->private = NULL' not in fault[fault.index('swap_cache_add_folio('):]

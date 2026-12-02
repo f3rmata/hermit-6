@@ -25,14 +25,15 @@ Important environment:
   PAGE_SIZES_KB="4 16 32 64 128 256 512 1024 2048"
     Each value is a maximum allocation size; smaller orders remain eligible.
   GAPBS_DIR=                         (GAPBS checkout containing src/; required)
-  GAPBS_KERNEL=bfs                   (bfs or pr)
+  GAPBS_KERNEL=bfs                   (bfs, pr, bc, sssp or tc)
   GAPBS_SCALE=24                     (Kronecker graph with 2^scale vertices)
   GAPBS_DEGREE=16                    (average degree)
   GAPBS_TRIALS=4                     (timed trials, each verified)
+  GAPBS_BC_ITERS=1                   (BC source vertices per trial)
   GAPBS_PR_ITERS=20                  (PageRank only: maximum iterations)
   GAPBS_THREADS=8                    (OpenMP threads)
   BENCH_CPUS=0-7                     (taskset CPU list)
-  LOCAL_RATIO_PCT=70                 (limit = resident MiB * ratio / 100)
+  LOCAL_RATIO_PCT=70                 (bfs/pr; bc/sssp/tc default to 35)
   MEMORY_LIMIT_MB=                   (absolute limit shared across comparison cases)
   BENCH_REPEATS=3
   QUIET_INTERVAL_SEC=1
@@ -58,11 +59,16 @@ MODE=$(normalize_mode "${requested_mode:-cgroup-hermit}")
 [ "$MODE" = cgroup-hermit ] || rdma_die "this benchmark requires MODE=cgroup-hermit"
 
 PAGE_SIZES_KB=${PAGE_SIZES_KB:-"4 16 32 64 128 256 512 1024 2048"}
-LOCAL_RATIO_PCT=${LOCAL_RATIO_PCT:-70}
 BENCH_REPEATS=${BENCH_REPEATS:-3}
 GAPBS_DIR=${GAPBS_DIR:-}
 GAPBS_KERNEL=${GAPBS_KERNEL:-bfs}
+case "$GAPBS_KERNEL" in
+  bfs|pr) LOCAL_RATIO_PCT=${LOCAL_RATIO_PCT:-70}; min_limit_mb=256 ;;
+  bc|sssp|tc) LOCAL_RATIO_PCT=${LOCAL_RATIO_PCT:-35}; min_limit_mb=1 ;;
+  *) rdma_die "GAPBS_KERNEL must be bfs, pr, bc, sssp or tc" ;;
+esac
 GAPBS_SCALE=${GAPBS_SCALE:-24}
+GAPBS_BC_ITERS=${GAPBS_BC_ITERS:-1}
 GAPBS_DEGREE=${GAPBS_DEGREE:-16}
 GAPBS_TRIALS=${GAPBS_TRIALS:-4}
 GAPBS_PR_ITERS=${GAPBS_PR_ITERS:-20}
@@ -77,8 +83,7 @@ CGROUP=${PEBS_CGROUP:-/sys/fs/cgroup/hermit-gapbs}
 CSV="$RESULT_DIR/gapbs-swapio-summary.csv"
 current_pid=
 
-case "$GAPBS_KERNEL" in bfs|pr) ;; *) rdma_die "GAPBS_KERNEL must be bfs or pr" ;; esac
-for name in GAPBS_SCALE GAPBS_DEGREE GAPBS_TRIALS GAPBS_PR_ITERS GAPBS_THREADS BENCH_REPEATS; do
+for name in GAPBS_SCALE GAPBS_DEGREE GAPBS_TRIALS GAPBS_PR_ITERS GAPBS_BC_ITERS GAPBS_THREADS BENCH_REPEATS; do
   [[ "${!name}" =~ ^[1-9][0-9]*$ ]] || rdma_die "$name must be a positive integer"
 done
 [ "$GAPBS_SCALE" -le 30 ] || rdma_die "GAPBS_SCALE above 30 is not supported"
@@ -94,13 +99,18 @@ taskset -c "$BENCH_CPUS" true >/dev/null 2>&1 || \
 BIN=${GAPBS_BIN:-"${TMPDIR:-/tmp}/hermit-gapbs-${GAPBS_KERNEL}-$(id -u)"}
 if [ ! -x "$BIN" ] || [ "$HOOK" -nt "$BIN" ] || [ "$GAPBS_DIR/src/$GAPBS_KERNEL.cc" -nt "$BIN" ] || \
    [ -n "$(find "$GAPBS_DIR/src" -name '*.h' -newer "$BIN" -print -quit)" ]; then
+  mkdir -p "$(dirname "$BIN")"
   rdma_log "building $BIN"
   "${CXX:-g++}" -std=c++11 -O3 -Wall -fopenmp -I "$GAPBS_DIR/src" -include "$HOOK" \
     -o "$BIN" "$GAPBS_DIR/src/$GAPBS_KERNEL.cc"
 fi
 
 cmd=("$BIN" -g "$GAPBS_SCALE" -k "$GAPBS_DEGREE" -n "$GAPBS_TRIALS" -v)
-[ "$GAPBS_KERNEL" != pr ] || cmd+=(-i "$GAPBS_PR_ITERS")
+case "$GAPBS_KERNEL" in
+  bc) cmd+=(-i "$GAPBS_BC_ITERS") ;;
+  pr) cmd+=(-i "$GAPBS_PR_ITERS") ;;
+  tc) cmd+=(-s) ;; # GAPBS triangle counting requires an undirected graph
+esac
 
 cleanup_process() {
   if [ -n "$current_pid" ] && kill -0 "$current_pid" 2>/dev/null; then
@@ -186,7 +196,7 @@ for kb in $PAGE_SIZES_KB; do
 
     resident_bytes=$(sudo_cat "$CGROUP/memory.current")
     resident_mb=$((resident_bytes / 1024 / 1024))
-    limit_mb=$(benchmark_memory_limit_mb "$resident_mb" "$LOCAL_RATIO_PCT")
+    limit_mb=$(benchmark_memory_limit_mb "$resident_mb" "$LOCAL_RATIO_PCT" "$min_limit_mb")
     [ "$limit_mb" -lt "$resident_mb" ] || \
       rdma_die "computed limit ${limit_mb} MiB is not below resident ${resident_mb} MiB; lower LOCAL_RATIO_PCT or raise GAPBS_SCALE"
     check_swap_capacity "$((resident_mb - limit_mb))"

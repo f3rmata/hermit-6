@@ -46,6 +46,31 @@ class SweepTests(unittest.TestCase):
         self.assertEqual(shell('unset MEMORY_LIMIT_MB; benchmark_memory_limit_mb 2000 70').stdout.strip(),'1400')
         self.assertNotEqual(shell('MEMORY_LIMIT_MB=bad; benchmark_memory_limit_mb 2000 70',check=False).returncode,0)
 
+    def test_tier1_dry_run(self):
+        with tempfile.TemporaryDirectory() as d:
+            dest = Path(d)/'dry'
+            cmd = ['bash', str(COMMON.parent/'run_tier1_suite.sh'), '--dry-run', '--out', str(dest)]
+            plan = subprocess.check_output(cmd, text=True)
+            self.assertIn("120 cells ['off']", plan)
+            self.assertIn("150 cells ['off', 'policy-1999-fitpte']", plan)
+            plan = subprocess.check_output(cmd + ['--steps', 'static-curve', '--pages', '4 64',
+                                                  '--repeats', '1'], text=True)
+            self.assertIn("10 cells ['off']", plan)
+            self.assertFalse(dest.exists())
+
+    def test_gapbs_kernel_command_lines(self):
+        source = (COMMON.parent/'run_gapbs_page_sweep.sh').read_text()
+        commands = source[source.index('cmd=("$BIN"'):source.index('cleanup_process()')]
+        for kernel, extra in [('bfs', []), ('pr', ['-i', '20']), ('bc', ['-i', '4']),
+                              ('sssp', []), ('tc', ['-s'])]:
+            with self.subTest(kernel=kernel):
+                result = shell('BIN=kernel; GAPBS_KERNEL=$1; GAPBS_DEGREE=16; GAPBS_TRIALS=2; '
+                               'GAPBS_SCALE=22; GAPBS_BC_ITERS=4; GAPBS_PR_ITERS=20;\n'
+                               + commands + 'printf "%s\n" "${cmd[@]}"', kernel)
+                self.assertEqual(result.stdout.splitlines(),
+                                 ['kernel','-g','22','-k','16','-n','2','-v', *extra])
+        self.assertEqual(shell('benchmark_memory_limit_mb 500 35 1').stdout.strip(), '175')
+
     def test_standard_ycsb_mix_is_preserved(self):
         source=(COMMON.parent/'run_ycsb_page_sweep.sh').read_text()
         start=source.index('generate_workload_file() {')

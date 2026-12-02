@@ -67,6 +67,55 @@ python3 tools/rdma/pebs/run_workload_matrix.py \
 - 访问密度：`anon-1t-d50-high`、`anon-1t-d25-high`、`anon-1t-d6.25-high`（每个 2 MiB 区域访问一段连续页）、`anon-1t-d25-low`、`anon-1t-d6.25-low`（按互质步长分散）和 `anon-1t-d1p-high`（每区域 1 页），均为单线程、随机区域顺序。
 - 图负载：`gapbs-bfs`（16 次 trial）和 `gapbs-pr`（4 次 trial），8 线程，每次 trial 都验证。需要 `--gapbs` 指向 GAPBS 1.5 源码目录（默认 `~/pebs-apps-20261031/gapbs-1.5`）和 g++；`--gapbs-scale` 默认 24。`run_gapbs_page_sweep.sh` 以 `-include tools/rdma/gapbs_hermit_hook.h` 编译，建图完成后等待 SIGUSR2，降低 `memory.max` 后再开始计时。
 
+### Tier 1 应用矩阵
+
+`run_tier1_suite.sh` 默认先跑 8 档静态上限，再在 4/16/64/256/2048 KiB 比较 off 与 policy-1999-fitpte。每档运行 3 次，每次用 ADC 记录应用阶段的 RDMA 计数。下列五个 suite 使用 CPU 0–7，固定内存预算为 READY 时 cgroup 驻留量的 35%。
+
+| Suite | 数据与计量 |
+| --- | --- |
+| gapbs-bc / gapbs-sssp | GAPBS 1.5，scale 22，degree 16，BC 每轮一个源点，SSSP 两次 trial。trials/s 只计内核时间，RDMA 读字节包括 GAPBS 的串行验证。独立驱动另支持 `GAPBS_KERNEL=tc`。 |
+| faiss-ivf | FAISS CPU 1.13.2，NumPy 2.2.6，10M × 128 维，32,768 个合成簇，以已知簇中心训练 IVF-Flat。测逐条 top-10 查询（nprobe 16、Zipf 1.05），每 32 条验证一次已知自匹配 ID。 |
+| rocksdb-seek | RocksDB 9.11.2，6,291,456 条 1 KiB 记录，32 KiB 未压缩块，8 GiB LRU。direct reads 预热后用 cache-only iterator，逐条验证 key 和 value tag。 |
+| silo-ycsb | Silo 原生 ndb-proto2 事务，6,144,000 条 1 KiB 记录，95% 短扫描及 5% 点读，Zipf 0.99。验证返回的连续键、条数和记录头。每格重新载入内存表。 |
+
+FAISS、RocksDB 和 Silo 的驱动用 glibc 的 `MALLOC_TOP_PAD_=67108864` 为堆预留虚拟地址，使初次缺页时有空间分配到当前允许的最大阶。通过 `granularity.csv` 中 populate 阶段各阶的 `folio_store_bytes` 检查实际存储分布。RocksDB 还比较应用阶段前后进程的物理读写字节，任一增加即判该格失败。
+
+部署时在联网机下载 Python 3.12 x86_64 manylinux wheels、RocksDB v9.11.2 源码包和 Silo `cc11ca1ea949ef266ee12a9b1c310392519d9e3b`（含固定版本的 masstree 子模块），复制到 `~/tier1-apps`。在 dnet-61 上使用以下命令复现构建。RocksDB 源码放在 `rocksdb-src`，Silo 使用干净的 `silo-src` checkout，wheels 放在 `wheels`。
+
+```sh
+cd ~/tier1-apps
+rdma="$HOME/hermit-6/tools/rdma"
+mkdir -p bin data
+python3 -m venv --without-pip faiss-venv
+python3 -m pip --python faiss-venv/bin/python3 install --no-index --find-links wheels faiss-cpu==1.13.2 numpy==2.2.6 pytest
+faiss-venv/bin/python3 "$rdma/faiss_bench.py" --prepare --index data/faiss-ivf.index
+
+cmake -S rocksdb-src -B rocksdb-build -DCMAKE_BUILD_TYPE=Release -DWITH_TESTS=OFF \
+  -DWITH_BENCHMARK_TOOLS=OFF -DWITH_TOOLS=OFF -DWITH_GFLAGS=OFF -DWITH_ZSTD=ON \
+  -DWITH_JEMALLOC=OFF -DROCKSDB_BUILD_SHARED=OFF
+cmake --build rocksdb-build --target rocksdb -j16
+g++ -std=c++17 -O3 -I rocksdb-src/include "$rdma/rocksdb_hermit_bench.cc" \
+  rocksdb-build/librocksdb.a -lzstd -pthread -o bin/rocksdb_hermit_bench
+bin/rocksdb_hermit_bench --prepare data/rocksdb-db
+
+(cd silo-src && git apply "$rdma/silo-hermit.patch" && \
+  CPLUS_INCLUDE_PATH="$rdma" make -j16 MYSQL=0 USE_MALLOC_MODE=0 dbtest)
+ln -s ../silo-src/out-perf.masstree/benchmarks/dbtest bin/silo-dbtest
+```
+
+Silo 补丁接入双 SIGUSR2 协议、Zipf 访问、逐事务校验和延迟统计，同时处理 GCC 13 的模板查找和旧代码告警，移除 dbtest 未使用的 Berkeley DB 后端及 libaio 链接依赖。复现烟测与全量实验时使用新的输出目录。
+
+```sh
+cd ~/hermit-6
+python3 tools/rdma/pebs/run_workload_matrix.py --off-only --adc --pages 4 64 2048 \
+  --repeats 1 --suites gapbs-bc gapbs-sssp faiss-ivf rocksdb-seek silo-ycsb \
+  --output "$HOME/hermit-results/tier1-smoke-$(date +%Y%m%d-%H%M%S)"
+tools/rdma/run_tier1_suite.sh --dry-run
+tools/rdma/run_tier1_suite.sh --out "$HOME/hermit-results/tier1-$(date +%Y%m%d-%H%M%S)"
+```
+
+`--resume` 以 step 为单位恢复，保留中断 step 的数据后重新执行该 step。最终表格按 page ceiling 和 case 报告吞吐中位数、峰值以及对两个端点的比值。曲线形状由实测决定。
+
 内核 #20 的测试用法和结果见 [11-09 报告](../../docs/pebs/policy-results-20261109.md)：`--periods 1999 --repeats 3`，九档上限。传统 LRU 下 GAPBS BFS 在 2048 KiB 上限、`LOCAL_RATIO_PCT=70` 时会触发 memcg OOM；`memory-events-after.txt` 早于 trial，判断 OOM 要看 `dmesg-after.txt`。
 
 Redis 及 YCSB 的 Redis 服务统一使用 `--disable-thp no`，启动完成后、装载数据前保存

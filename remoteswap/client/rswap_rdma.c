@@ -705,6 +705,11 @@ err:
  */
 int rswap_init_rdma_queue(struct rdma_session_context *rdma_session, int idx)
 {
+#ifdef CONFIG_DEBUG_VM
+	char cache_name[40];
+#else
+	const char *cache_name = "fs_rdma_req_cache";
+#endif
 	int ret = 0;
 	struct rswap_rdma_queue *rdma_queue = &(rdma_session->rdma_queues[idx]);
 
@@ -725,8 +730,12 @@ int rswap_init_rdma_queue(struct rdma_session_context *rdma_session, int idx)
 	init_waitqueue_head(&rdma_queue->sem);
 	mutex_init(&rdma_queue->cq_lock);
 	atomic_set(&(rdma_queue->rdma_post_counter), 0);
+#ifdef CONFIG_DEBUG_VM
+	/* DEBUG_VM checks cache names before trying to merge caches. */
+	snprintf(cache_name, sizeof(cache_name), "fs_rdma_req_cache_%d", idx);
+#endif
 	rdma_queue->fs_rdma_req_cache =
-		kmem_cache_create("fs_rdma_req_cache",
+		kmem_cache_create(cache_name,
 				  sizeof(struct fs_rdma_req), 0,
 				  SLAB_TEMPORARY | SLAB_HWCACHE_ALIGN, NULL);
 	if (unlikely(rdma_queue->fs_rdma_req_cache == NULL)) {

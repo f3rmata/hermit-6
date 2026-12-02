@@ -200,7 +200,9 @@ class MatrixTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory)/'source'
             hashes = matrix.snapshot_sources(source)
-            self.assertIn('sweep_common.sh', hashes)
+            for name in ('sweep_common.sh', 'tier1_page_sweep.sh', 'faiss_bench.py',
+                         'rocksdb_hermit_bench.cc', 'tier1_bench.h', 'silo-hermit.patch'):
+                self.assertIn(name, hashes)
             self.assertIn('pebs/enable_pebs_pid.py', hashes)
             self.assertIn('pebs/run_workload_matrix.py', hashes)
             self.assertIn('pebs/page_selection_metrics.py', hashes)
@@ -249,6 +251,33 @@ class MatrixTests(unittest.TestCase):
         plain = json.loads(subprocess.check_output(['python3', str(RDMA/'pebs/run_workload_matrix.py'),
                                                     '--dry-run', '--suites', 'redis'], text=True))
         self.assertNotIn('GAPBS_DIR', plain['environment'])
+
+    def test_tier1_off_only_and_app_paths(self):
+        suites = ['gapbs-bc', 'gapbs-sssp', 'faiss-ivf', 'rocksdb-seek', 'silo-ycsb']
+        cmd = [sys.executable, str(RDMA/'pebs/run_workload_matrix.py'), '--dry-run', '--off-only',
+               '--pages', '64', '2048', '--repeats', '1', '--suites', *suites,
+               '--faiss-python', '/py', '--faiss-index', '/index', '--rocksdb-bin', '/rocks',
+               '--rocksdb-db', '/db', '--silo-bin', '/silo']
+        plan = json.loads(subprocess.check_output(cmd))
+        self.assertEqual([(r['suite'], r['page_kb'], r['case'], r['mode']) for r in plan['plan']],
+                         [(s, p, 'off', None) for s in suites for p in (64, 2048)])
+        env = plan['environment']
+        self.assertEqual([env[k] for k in ('FAISS_PYTHON', 'FAISS_INDEX', 'ROCKSDB_BIN', 'ROCKSDB_DB', 'SILO_BIN')],
+                         ['/py', '/index', '/rocks', '/db', '/silo'])
+        for suite in suites:
+            script, values = matrix.SUITES[suite]
+            self.assertTrue((RDMA/script).is_file())
+            self.assertEqual((values['LOCAL_RATIO_PCT'], values['BENCH_CPUS']), (35, '0-7'))
+        override = json.loads(subprocess.check_output(
+            [sys.executable, str(RDMA/'pebs/run_workload_matrix.py'), '--dry-run', '--off-only',
+             '--pages', '4', '64', '--repeats', '1', '--suites', 'rocksdb-seek', 'silo-ycsb',
+             '--local-ratio', '55']))
+        self.assertEqual(override['environment']['LOCAL_RATIO_PCT'], '55')
+        dry = subprocess.check_output(
+            ['bash', str(RDMA/'run_tier1_suite.sh'), '--dry-run', '--repeats', '1',
+             '--local-ratio', '55', '--suites', 'rocksdb-seek silo-ycsb'], text=True)
+        self.assertIn('16 cells', dry)
+        self.assertIn('20 cells', dry)
 
     def test_gapbs_results_require_every_trial_verified(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -513,6 +542,29 @@ int main() { CLApp cli; Graph g; int runs = 0;
             self.assertEqual((large['folio_loads'], large['read_wrs'], large['read_bytes']), (2, 1, 65536))
             self.assertEqual((large['folio_fallback_4k'], large['pebs_decisions'], large['pebs_actual_swapins']), (1, 3, 2))
             self.assertEqual(large['read_byte_share'], 0.5)
+            # All five Tier 1 suites use the same phase counters and fixed-budget evidence.
+            summary = root/'redis-swapio-summary.csv'
+            saved_summary = summary.read_text()
+            (root/'memory-policy.txt').write_text('fixed-max-v1')
+            for phase in ('before-swapin', 'after-swapin'):
+                (root/f'memory-max-{phase}.txt').write_text(str(350 << 20))
+            for suite, metric, unit, duration in [
+                    ('gapbs-bc', 'trials_per_sec', 'trials/s', 'trial_sec_total'),
+                    ('gapbs-sssp', 'trials_per_sec', 'trials/s', 'trial_sec_total'),
+                    ('faiss-ivf', 'qps', 'queries/s', 'run_sec'),
+                    ('rocksdb-seek', 'ops_per_sec', 'ops/s', 'run_sec'),
+                    ('silo-ycsb', 'ops_per_sec', 'txns/s', 'run_sec')]:
+                tier_row = dict(suite=suite, page_kb=64)
+                with self.subTest(suite=suite):
+                    header = (f'page_kb,limit_mb,trials,verified_trials,{metric},{duration},'
+                              'read_avg_us,read_p95_us,read_p99_us,checksum_errors\n')
+                    summary.write_text(header + '64,350,1,1,420,2,5,7,9,0\n')
+                    self.assertEqual(matrix.validate_results(root, tier_row), [])
+                    self.assertEqual(matrix.collect_measurement(root, tier_row)['performance'],
+                                     dict(metric=metric, unit=unit, throughput=420., duration_sec=2.))
+                    summary.write_text(header + '64,350,1,1,420,2,5,7,9,1\n')
+                    self.assertTrue(matrix.validate_results(root, tier_row))
+            summary.write_text(saved_summary)
             # Current kernels keep actual sizes but no longer make folio-order decisions.
             saved_pebs = {p: p.read_text() for p in root.glob('*.pebs')}
             for p, text in saved_pebs.items():
