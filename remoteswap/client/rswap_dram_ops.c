@@ -58,11 +58,12 @@ static int rswap_hermit_batch(struct hermit_batch *batch)
 
 	for (i = 0; i < batch->nr; i++) {
 		size_t off = (size_t)batch->offsets[i] << PAGE_SHIFT;
+		struct page *page = folio_page(batch->folios[i], batch->subpages[i]);
 
 		batch->status[i] = batch->write ?
 			(force_local ? -EOPNOTSUPP :
-			 rswap_dram_write(folio_page(batch->folios[i], 0), off)) :
-			rswap_dram_read(folio_page(batch->folios[i], 0), off);
+			 rswap_dram_write(page, off)) :
+			rswap_dram_read(page, off);
 	}
 	return 0;
 }

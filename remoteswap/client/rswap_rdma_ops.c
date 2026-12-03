@@ -541,7 +541,10 @@ static int rswap_send_batch(struct hermit_batch *batch,
 	for (i = 0; i < nr; i++) {
 		struct ib_sge *sge = &req->batch_sge[i];
 
-		sge->addr = ib_dma_map_page(dev, folio_page(batch->folios[first + i], 0),
+		struct page *page = folio_page(batch->folios[first + i],
+					       batch->subpages[first + i]);
+
+		sge->addr = ib_dma_map_page(dev, page,
 					  0, PAGE_SIZE, req->dma_dir);
 		if (ib_dma_mapping_error(dev, sge->addr)) {
 			ret = -ENOMEM;
@@ -598,8 +601,6 @@ static int rswap_backend_submit_batch(struct hermit_batch *batch)
 
 		nr = 1;
 		while (nr < limit && i + nr < batch->nr &&
-		       (batch->write || batch->addresses[i + nr] ==
-			batch->addresses[i] + nr * PAGE_SIZE) &&
 		       batch->offsets[i + nr] == batch->offsets[i] + nr &&
 		       batch->offsets[i] / boundary == batch->offsets[i + nr] / boundary)
 			nr++;
@@ -636,12 +637,19 @@ static int rswap_backend_poll_batch(struct hermit_batch *batch, bool wait)
 	 */
 	if (ret && !batch->write) {
 		for (i = 0; i < batch->nr; i++) {
-			struct hermit_io io = {
-				.entry = batch->entries[i], .folio = batch->folios[i],
-				.remote_offset = batch->offsets[i], .cpu = batch->cpu,
-			};
+			struct rswap_io_context *retry;
+			struct page *page = folio_page(batch->folios[i], batch->subpages[i]);
 
-			batch->status[i] = rswap_backend_load(&io, false);
+			retry = rswap_io_alloc(batch->cpu, QP_LOAD_SYNC, GFP_NOIO);
+			if (IS_ERR(retry)) {
+				batch->status[i] = PTR_ERR(retry);
+				continue;
+			}
+			batch->status[i] = rswap_rdma_send(retry, batch->cpu,
+					batch->offsets[i], page, PAGE_SIZE, QP_LOAD_SYNC);
+			if (!batch->status[i])
+				batch->status[i] = rswap_io_poll(retry, true);
+			rswap_io_free(retry);
 		}
 	}
 	return 0;
