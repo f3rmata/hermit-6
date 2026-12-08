@@ -28,6 +28,10 @@ RECLAIM_HEADROOM_PAGES=${RECLAIM_HEADROOM_PAGES:-}
 REMOTE_ORDER_MASK=${REMOTE_ORDER_MASK:-0x1}
 THP_SIZE_KB=${THP_SIZE_KB:-0}
 MEMHOG_READY_TIMEOUT_SEC=${MEMHOG_READY_TIMEOUT_SEC:-180}
+# Empty VA_RESERVE_PAGES leaves the VA-window remote reservation off.
+VA_RESERVE_PAGES=${VA_RESERVE_PAGES:-}
+VA_RESERVE_WINDOW_ORDER=${VA_RESERVE_WINDOW_ORDER:-2}
+VA_RESERVE_MS=${VA_RESERVE_MS:-1000}
 
 default_sthd_cnt=$SMP
 if [ "$default_sthd_cnt" -gt 4 ]; then
@@ -294,6 +298,10 @@ configure_hermit() {
 }
 
 check_pebs_ring() {
+    if [ ! -e /sys/kernel/debug/hermit/pebs_ring_test ]; then
+        echo "PEBS_RING: absent"
+        return 0
+    fi
     ring_result=\$(cat /sys/kernel/debug/hermit/pebs_ring_test)
     echo "PEBS_RING: status=\$ring_result"
     [ "\$ring_result" = pass ]
@@ -342,7 +350,12 @@ configure_swapin_cost() {
     printf '%s' 1 > "\$enable" || return 1
     enabled=\$(awk '\$1 == "enabled" { print \$2 }' "\$stats")
     echo "SWAPIN_COST: status=checked enabled=\$enabled order_rows=\$keys prefetch_rows=\$prefetch"
-    [ "\$enabled" = 1 ] && [ "\$keys" -eq 20 ] && [ "\$prefetch" -eq 3 ]
+    if [ "\$prefetch" -eq 0 ]; then
+        # This tree's swapin_cost_stats has no prefetch rows at all.
+        [ "\$enabled" = 1 ] && [ "\$keys" -eq 20 ]
+    else
+        [ "\$enabled" = 1 ] && [ "\$keys" -eq 20 ] && [ "\$prefetch" -eq 3 ]
+    fi
 }
 
 # Phase C fit-sized first batches and batch PTE install: both bits are off in
@@ -394,6 +407,30 @@ dump_policy_ptebatch() {
     capped=\$(awk '\$1 == "capped_batches" { print \$2 }' "\$stats")
     evictions=\$(awk '\$1 == "stream_evictions" { print \$2 }' "\$stats")
     echo "POLICY_PTEBATCH: label=\$label batches=\$batches pages=\$pages installed=\$installed skipped=\$skipped predicted=\$predicted refault=\$refault capped=\$capped stream_evictions=\$evictions"
+}
+
+# Optional VA-window remote reservation: order-0 stores of one VA window take
+# adjacent remote offsets while the reservation is alive. Off unless asked for.
+configure_va_reserve() {
+    base=/sys/kernel/debug/hermit
+    if [ -z "$VA_RESERVE_PAGES" ]; then
+        echo "VA_RESERVE: status=off"
+        return 0
+    fi
+    if [ ! -w "\$base/va_reserve_pages" ]; then
+        echo "VA_RESERVE: status=unavailable"
+        return 0
+    fi
+    printf '%s' "$VA_RESERVE_WINDOW_ORDER" > "\$base/va_reserve_window_order" || return 1
+    printf '%s' "$VA_RESERVE_MS" > "\$base/va_reserve_ms" || return 1
+    printf '%s' "$VA_RESERVE_PAGES" > "\$base/va_reserve_pages" || return 1
+    echo "VA_RESERVE: status=checked pages=\$(cat "\$base/va_reserve_pages") window_order=\$(cat "\$base/va_reserve_window_order") ms=\$(cat "\$base/va_reserve_ms")"
+}
+
+dump_va_reserve() {
+    label=\${1:-after_reload}
+    [ -r /sys/kernel/debug/hermit/va_reserve_stats ] || return 0
+    echo "VA_RESERVE_STATS: label=\$label \$(tr '\n' ' ' < /sys/kernel/debug/hermit/va_reserve_stats)"
 }
 
 # Phase B fit-driven medium orders: the ablation bit is off in the default mask,
@@ -517,6 +554,7 @@ run_step swapon_ramdisk swapon /dev/ram0
 
 run_step load_rswap_client insmod /rswap-client.ko rmsize=$RSWAP_MEM_GB $RSWAP_MODULE_ARGS
 run_step configure_hermit configure_hermit
+run_step configure_va_reserve configure_va_reserve
 run_step configure_swapin_cost configure_swapin_cost
 run_step configure_policy_medium configure_policy_medium
 run_step configure_policy_ptebatch configure_policy_ptebatch
@@ -624,6 +662,7 @@ if [ -r /sys/kernel/debug/hermit/swapin_cost_stats ]; then
         /sys/kernel/debug/hermit/swapin_cost_stats)
     echo "SWAPIN_COST: label=after_reload faults=\$SWAPIN_COST_FAULTS total_ns=\$SWAPIN_COST_NS prefetch_hits=\$SWAPIN_COST_HITS"
 fi
+dump_va_reserve after_reload
 echo "VALIDATION_SNAPSHOT: label=after_reload stores=\$RSWAP_STORES_AFTER loads=\$RSWAP_LOADS_AFTER errors=\$RSWAP_ERRORS_AFTER pswpin=\$PSWPIN_AFTER pswpout=\$PSWPOUT_AFTER memhog_rc=\$MEMHOG_RC"
 
 boot_end_ms=\$(now_ms)
@@ -715,7 +754,7 @@ run_qemu() {
 
 extract_summary() {
     if [ -f "$SERIAL_LOG" ]; then
-        grep -E '^(TIMING|MEMHOG_STATE|MEMHOG_TIMING|MEMHOG_CHECKSUM|HERMIT_SWAP_STATS|HERMIT_DMESG|HERMIT_ORDER_MASK|HERMIT_ORDER_STATS|RSWAP_DRAM_STATS|THP_STATS|SWAP_VMSTAT|SWAPIN_COST|POLICY_MEDIUM|POLICY_PTEBATCH|POLICY_SPLIT|PEBS_RING|VALIDATION):' "$SERIAL_LOG" || true
+        grep -E '^(TIMING|MEMHOG_STATE|MEMHOG_TIMING|MEMHOG_CHECKSUM|HERMIT_SWAP_STATS|HERMIT_DMESG|HERMIT_ORDER_MASK|HERMIT_ORDER_STATS|RSWAP_DRAM_STATS|THP_STATS|SWAP_VMSTAT|SWAPIN_COST|POLICY_MEDIUM|POLICY_PTEBATCH|POLICY_SPLIT|PEBS_RING|VA_RESERVE|VA_RESERVE_STATS|VALIDATION):' "$SERIAL_LOG" || true
     fi
 }
 

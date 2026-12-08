@@ -2962,9 +2962,15 @@ static void set_ptes(struct mm_struct *mm,unsigned long addr,pte_t *p,pte_t v,un
 { (void)mm; (void)addr; assert(n); for(unsigned int i=0;i<n;i++) p[i]=pte_advance_pfn(v,i); }
 '''
     rmap = (root / 'rmap.c').read_text()
-    early = rmap[rmap.index('void joint_harvest('):].split('#endif', 1)[0]
+    joint = (root / 'joint_ctl.h').read_text()
+    events = joint[joint.index('enum joint_event {'):].split('};', 1)[0] + '};\n'
+    early = rmap[rmap.index('int joint_harvest('):].split('#endif', 1)[0]
     code += r'''
 #define PG_joint_sample 19
+#define pte_protnone(p) ((p)&16)
+static int observed[J_NR_EVENTS];
+static void joint_count(struct folio *f, enum joint_event e)
+{ (void)f; observed[e]++; }
 static unsigned int early_calls, early_nr, early_young;
 static void joint_record(struct folio *f, unsigned int nr, unsigned int young)
 { (void)f; early_calls++; early_nr=nr; early_young=young; }
@@ -3003,21 +3009,33 @@ int main(void)
         p[i]=pte_advance_pfn(pte_mkold(base),i);
     p[3]|=2; p[490]|=2;
     test_and_set_bit(PG_joint_sample,&f.page[1].flags.f);
-    joint_harvest(&f,&vma,3*PAGE_SIZE,p+3);
+    joint_harvest(&f,&vma,3*PAGE_SIZE,p+3,3);
     p[3]&=~2UL;
-    joint_harvest(&f,&vma,490*PAGE_SIZE,p+490);
+    joint_harvest(&f,&vma,490*PAGE_SIZE,p+490,-1);
     assert(early_calls==1 && early_nr==512 && early_young==2);
     p[499]=0;
     test_and_set_bit(PG_joint_sample,&f.page[1].flags.f);
-    joint_harvest(&f,&vma,490*PAGE_SIZE,p+490);
+    joint_harvest(&f,&vma,490*PAGE_SIZE,p+490,-1);
     assert(early_calls==1 && !(f.page[1].flags.f & BIT(PG_joint_sample)));
+    assert(observed[J_OK]==1 && observed[J_PFN]==1 && observed[J_NOTAG]==1);
+    p[499]=pte_advance_pfn(pte_mkold(base),499);
+    p[499]|=4; /* Dirty but old is ambiguous. */
+    test_and_set_bit(PG_joint_sample,&f.page[1].flags.f);
+    assert(joint_harvest(&f,&vma,0,p,490)<0);
+    p[499]&=~4UL;
+    test_and_set_bit(PG_joint_sample,&f.page[1].flags.f);
+    assert(joint_harvest(&f,&vma,0,p,3)<0); /* Demand A-bit was cleared. */
+    f.maps--;
+    test_and_set_bit(PG_joint_sample,&f.page[1].flags.f);
+    assert(joint_harvest(&f,&vma,0,p,490)<0);
+    assert(observed[J_UNCERTAIN]==2 && observed[J_MAPCOUNT]==1);
     return 0;
 }
 '''
     with tempfile.TemporaryDirectory() as tmp:
         binary = Path(tmp) / 'probe'
         subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu11', '-x', 'c', '-',
-                        '-o', str(binary)], input=stats + code +
+                        '-o', str(binary)], input=stats + events + code +
                        source[source.index('bool hermit_probe_install('):] + early + cases,
                        text=True, check=True)
         subprocess.run([str(binary)], check=True)
@@ -3071,7 +3089,10 @@ int main(void){
 def test_joint_window_hysteresis():
     """Replay sparse, dense, mixed and contended windows through the production FSM."""
     source = (Path(__file__).resolve().parents[3] / 'linux-stable/mm/memcontrol.c').read_text()
-    state = source[source.index('struct joint_state {'):].split('\n};', 1)[0] + '\n};\n'
+    state = source[source.index('struct joint_history {'):].split('#endif', 1)[0]
+    header = (Path(__file__).resolve().parents[3] / 'linux-stable/mm/joint_ctl.h').read_text()
+    events = header[header.index('enum joint_event {'):].split('};', 1)[0] + '};\n'
+    predict = source[source.index('static bool joint_history_fresh('):source.index('void joint_explored(')]
     tick = source[source.index('static void joint_tick('):source.index('unsigned long joint_orders(')]
     prelude = r'''
 #include <assert.h>
@@ -3079,6 +3100,9 @@ def test_joint_window_hysteresis():
 #include <stdint.h>
 typedef uint64_t u64;
 typedef uint32_t u32;
+typedef int spinlock_t;
+#define smp_store_release(p,v) (*(p)=(v))
+#define ktime_get_ns() (1ULL+jiffies)
 typedef int atomic_t;
 typedef int64_t atomic64_t;
 #define READ_ONCE(x) (x)
@@ -3097,6 +3121,45 @@ static unsigned long jiffies;
 struct mem_cgroup { unsigned int hermit_order_cap; unsigned long memory_events[1]; };
 static int atomic_cmpxchg_acquire(int *p, int expected, int value) {
     int old=*p; if(old==expected) *p=value; return old;
+}
+'''
+    # Separate fixtures exercise the actual memcg history functions.
+    prediction_fixture = r'''
+#define spin_lock(p) ((void)(p))
+#define spin_unlock(p) ((void)(p))
+#define atomic64_inc(p) (++*(p))
+#define HZ 1000
+#define WORKINGSET_REFAULT_ANON 0
+static u64 epoch=123;
+#define joint_predict_epoch() (epoch)
+struct memcg_vmstats { struct joint_state joint; };
+struct mem_cgroup { struct memcg_vmstats *vmstats; unsigned long refaults; };
+#define memcg_page_state(cg,item) ((cg)->refaults)
+struct folio { struct mem_cgroup *cg; unsigned int order; };
+#define folio_order(f) ((f)->order)
+#define folio_memcg(f) ((f)->cg)
+'''
+    prediction_cases = r'''
+int main(void) {
+    struct memcg_vmstats stats={0};
+    struct mem_cgroup cg={.vmstats=&stats};
+    struct folio f={&cg,2};
+    for(int i=0;i<4;i++) {
+        assert(!joint_predict_ready(&cg,2,epoch));
+        joint_predict_observe(&f,epoch,false,true);
+    }
+    assert(joint_predict_ready(&cg,2,epoch) && !joint_predict_ready(&cg,3,epoch));
+    joint_predict_observe(&f,epoch,true,true);
+    joint_predict_observe(&f,epoch,true,false);
+    assert(stats.joint.predict_hit==1 && stats.joint.predict_miss==1);
+    assert(!joint_predict_ready(&cg,2,epoch));
+    for(int i=0;i<4;i++) joint_predict_observe(&f,epoch,false,true);
+    cg.refaults++;
+    assert(!joint_predict_ready(&cg,2,epoch));
+    for(int i=0;i<4;i++) joint_predict_observe(&f,epoch,false,true);
+    assert(!joint_predict_ready(&cg,2,0) && !joint_predict_ready(&cg,2,epoch+1));
+    jiffies+=HZ;
+    assert(!joint_predict_ready(&cg,2,epoch));
 }
 '''
     cases = r'''
@@ -3127,15 +3190,32 @@ int main(void) {
         jiffies+=250; s.packed[2]+=(4ULL<<32)+16;
         joint_tick(&cg,&s);
     }
-    assert(cg.hermit_order_cap==2);
+    assert(cg.hermit_order_cap==2 && !s.cap9_since_ns);
+    for(unsigned int order=3;order<=9;order++) {
+        for(int i=0;i<4;i++) {
+            jiffies+=250;
+            s.packed[order]+=(4ULL<<32)+(4ULL<<order);
+            joint_tick(&cg,&s);
+        }
+        assert(cg.hermit_order_cap==order);
+        assert(!!s.cap9_since_ns==(order==9));
+    }
+    jiffies+=250; s.packed[9]+=(4ULL<<32)+4;
+    joint_tick(&cg,&s);
+    assert(!s.cap9_since_ns && cg.hermit_order_cap==6);
     return 0;
 }
 '''
     with tempfile.TemporaryDirectory() as tmp:
         binary = Path(tmp) / 'joint-window'
         subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu11', '-x', 'c', '-',
-                        '-o', str(binary)], input=prelude + state + tick + cases,
+                        '-o', str(binary)], input=prelude + events + state + tick + cases,
                        text=True, check=True)
+        subprocess.run([str(binary)], check=True)
+        prediction_prelude = prelude[:prelude.index('struct mem_cgroup {')]
+        subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu11', '-x', 'c', '-',
+                        '-o', str(binary)], input=prediction_prelude + events + state +
+                       prediction_fixture + predict + prediction_cases, text=True, check=True)
         subprocess.run([str(binary)], check=True)
 
 
@@ -3182,3 +3262,87 @@ def test_retain_publish_order():
     for step in steps:
         position = fault.index(step, position) + len(step)
     assert 'folio->private = NULL' not in fault[fault.index('swap_cache_add_folio('):]
+
+
+def test_joint_orders_exploration_and_prediction():
+    """Run the admission function with fixed margin, RNG draws and history."""
+    mm = Path(__file__).resolve().parents[3] / 'linux-stable/mm'
+    source = (mm / 'memcontrol.c').read_text()
+    function = source[source.index('unsigned long joint_orders('):source.index('int joint_stats_show(')]
+    assert 'memcg->hermit_order_cap = 2;' in source
+    assert 'memcg->vmstats->joint.cap9_since_ns = 0;' in source
+    fixture = r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <limits.h>
+#define unlikely(x) (x)
+#define READ_ONCE(x) (x)
+#define BIT(x) (1UL << (x))
+#define min(a,b) ((a)<(b)?(a):(b))
+#define min_t(t,a,b) min((t)(a),(t)(b))
+#define __fls(x) ((unsigned)(sizeof(long)*8-1-__builtin_clzl(x)))
+#define ilog2(x) __fls(x)
+#define PAGE_COUNTER_MAX ULONG_MAX
+#define FAULT_FLAG_WRITE 1
+#define FAULT_FLAG_UNSHARE 2
+typedef unsigned long swp_entry_t;
+struct page_counter { unsigned long max, used; struct page_counter *parent; };
+struct joint_state { int explorations, predict_trim; };
+struct stats { struct joint_state joint; };
+struct mem_cgroup { struct stats *vmstats; struct page_counter memory;
+                    unsigned int hermit_order_cap; int css; };
+struct vma { int *vm_mm; };
+struct vm_fault { struct vma *vma; int flags; };
+static struct stats stats;
+static struct mem_cgroup cg={&stats,{1024,0,0},2,0};
+static unsigned long joint_predict_since_ns;
+static bool ready, remote=true;
+static unsigned int explore_draw, holdout_draw, divisor;
+#define mem_cgroup_disabled() false
+#define swapin_charge_target(mm,e) (&cg)
+#define page_counter_read(c) ((c)->used)
+#define joint_fault(s,v,t) ((void)0)
+#define joint_tick(c,s) ((void)0)
+#define atomic64_inc(p) (++*(p))
+#define joint_predict_epoch() (joint_predict_since_ns)
+#define joint_predict_ready(c,o,e) (ready)
+#define hermit_backend_entry_remote(e) (remote)
+#define css_put(p) ((void)0)
+static unsigned int get_random_u32_below(unsigned int d) {
+    if (d==8) return holdout_draw;
+    divisor=d; return explore_draw;
+}
+'''
+    cases = r'''
+int main(void) {
+    struct vma v={0}; struct vm_fault f={&v,0};
+    unsigned int exp=0;
+    unsigned long mask=BIT(2)|BIT(3);
+    assert(joint_orders(&f,0,mask,512,&exp)==mask && exp==3 && divisor==128);
+    exp=0; explore_draw=1;
+    assert(joint_orders(&f,0,mask,512,&exp)==BIT(2) && !exp);
+    joint_predict_since_ns=1;
+    holdout_draw=1;
+    assert(joint_orders(&f,0,mask,512,&exp)==BIT(2)); /* no training */
+    ready=true;
+    assert(!joint_orders(&f,0,mask,512,&exp) && stats.joint.predict_trim==1);
+    holdout_draw=0;
+    assert(joint_orders(&f,0,mask,512,&exp)==BIT(2)); /* validation read */
+    holdout_draw=1; f.flags=FAULT_FLAG_WRITE;
+    assert(joint_orders(&f,0,mask,512,&exp)==BIT(2));
+    f.flags=0; remote=false;
+    assert(joint_orders(&f,0,mask,512,&exp)==BIT(2));
+    remote=true; explore_draw=0;
+    assert(joint_orders(&f,0,mask,512,&exp)==mask && exp==3);
+    exp=0; cg.memory.used=512;
+    assert(!joint_orders(&f,0,mask,512,&exp) && !exp);
+    cg.memory.used=0; cg.hermit_order_cap=0;
+    assert(joint_orders(&f,0,mask,512,&exp)==BIT(2) && exp==2 && divisor==384);
+    assert(stats.joint.explorations==3 && stats.joint.predict_trim==1);
+}
+'''
+    with tempfile.TemporaryDirectory() as tmp:
+        binary = Path(tmp) / 'joint-orders'
+        subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu11', '-x', 'c', '-',
+                        '-o', str(binary)], input=fixture + function + cases, text=True, check=True)
+        subprocess.run([str(binary)], check=True)
