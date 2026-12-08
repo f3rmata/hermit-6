@@ -38,14 +38,13 @@ inline struct rswap_rdma_queue *get_rdma_queue(unsigned int cpu,
  * RDMA connection initialization
  */
 int main(int argc, char *argv[]) {
-  struct sockaddr_in6 addr;
+  struct addrinfo hints = {}, *address = NULL;
   struct rdma_cm_event *event = NULL;
   struct rdma_cm_id *listener = NULL;
   struct rdma_event_channel *ec = NULL;
 
   int mem_size_in_gb;
   uint16_t port = 0;
-  char ip_str[INET_ADDRSTRLEN];
 
   if (argc < 5) {
     printf(
@@ -53,34 +52,38 @@ int main(int argc, char *argv[]) {
         argv[0]);
     exit(-1);
   }
-  strcpy(ip_str, argv[1]);
   port = atoi(argv[2]);
   mem_size_in_gb = atoi(argv[3]);
   region_num = mem_size_in_gb / REGION_SIZE_GB;
   online_cores = atoi(argv[4]);
   rdma_num_queues = online_cores * NUM_QP_TYPE;
 
-  fprintf(stderr, "%s, trying to bind to %s:%d.\n", __func__, ip_str, port);
+  fprintf(stderr, "%s, trying to bind to %s:%d.\n", __func__, argv[1], port);
 
-  memset(&addr, 0, sizeof(addr));
-  addr.sin6_family = AF_INET6;
-  inet_pton(AF_INET6, ip_str, &addr.sin6_addr);
-  addr.sin6_port = htons(port);
+  hints.ai_flags = AI_NUMERICHOST | AI_NUMERICSERV;
+  hints.ai_socktype = SOCK_STREAM;
+  if (getaddrinfo(argv[1], argv[2], &hints, &address) != 0)
+    return EXIT_FAILURE;
 
   ec = rdma_create_event_channel();
   if (!ec) {
     fprintf(stderr, "rdma_create_event_channel failed %p.\n", ec);
+    return EXIT_FAILURE;
   }
   if (rdma_create_id(ec, &listener, NULL, RDMA_PS_TCP)) {
     fprintf(stderr, "rdma_create_id failed.\n");
+    return EXIT_FAILURE;
   }
-  int ret = 0;
-  if (rdma_bind_addr(listener, (struct sockaddr *)&addr)) {
+  int bind_status = rdma_bind_addr(listener, address->ai_addr);
+  freeaddrinfo(address);
+  if (bind_status) {
 
-    fprintf(stderr, "rdma_bind_addr failed %d.\n", ret);
+    perror("rdma_bind_addr");
+    return EXIT_FAILURE;
   }
   if (rdma_listen(listener, 10)) {
     fprintf(stderr, "rdma_listen failed,return non-zero\n");
+    return EXIT_FAILURE;
   }
   port = ntohs(rdma_get_src_port(listener));
   fprintf(stderr, "listening on port %d.\n", port);
