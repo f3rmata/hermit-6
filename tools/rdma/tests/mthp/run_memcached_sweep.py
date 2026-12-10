@@ -11,7 +11,7 @@ import socket
 import subprocess
 import time
 
-from sweep_all import CG, D, T, configure_max_page, put, snapshot
+from sweep_all import CG, D, PC, POLICIES, T, configure_max_page, put, read_knobs, snapshot
 from run_breakdown import read_adc, read_swapin_cost
 
 
@@ -150,11 +150,21 @@ def run_one(args, max_kb, policy, rep, outdir):
             pmd_no_col=delta.get('split_pmd_no_collision', 0),
             age_ok=delta.get('age_split_succeeded', 0),
             pages_col=delta.get('pages_collapsed', 0),
+            rd_wrs_o0=delta.get('rd_wrs_o0', 0),
+            rd_wrs_o9=delta.get('rd_wrs_o9', 0),
+            ro_to_cache=delta.get('cr_ro_to_cache', 0),
+            wr_direct_o0=delta.get('cr_wr_direct_o0', 0),
+            stream_direct=delta.get('cr_stream_direct', 0),
+            cache_hits=delta.get('cr_cache_hits', 0),
+            clean_reclaim_pages=delta.get('cr_clean_reclaim_pages', 0),
+            swap_peak_mib=round(after.get('swap_peak', 0) / (1 << 20), 1),
+            sdb6_writes=delta.get('sdb6_writes', 0),
         )
-        print(f'memcached {max_kb:4d}K {policy:10s} r{rep}: rate={rate:10.1f} ops/s p99={p99_us:7.1f}us '
+        print(f'memcached {max_kb:4d}K {policy:12s} r{rep}: rate={rate:10.1f} ops/s p99={p99_us:7.1f}us '
               f'rd={row["read_mib"]:7.1f}M wr={row["write_mib"]:7.1f}M '
-              f'sp={row["splits"]:4d}(pmd={row["pmd_splits"]:3d},nc={row["pmd_no_col"]:4d},ag={row["age_ok"]:3d}) '
-              f'mg={row["merges"]:4d}', flush=True)
+              f'sp={row["splits"]:4d}(pmd={row["pmd_splits"]:3d},ag={row["age_ok"]:3d}) '
+              f'roC={row["ro_to_cache"]:7d} cln={row["clean_reclaim_pages"]:7d} '
+              f'swpPk={row["swap_peak_mib"]:6.1f}M sdb6={row["sdb6_writes"]}', flush=True)
 
         adc_rows, cost_rows = [], []
         if args.breakdown:
@@ -194,11 +204,16 @@ def run_one(args, max_kb, policy, rep, outdir):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--output', required=True)
-    ap.add_argument('--policies', nargs='+', default=['static', 'plan2', 'split-only', 'full-all'])
+    ap.add_argument('--policies', nargs='+',
+                    default=['hermit-sc', 'static', 'plan2-ac', 'plan2-coldro', 'split-coldro'])
     ap.add_argument('--max-pages', nargs='+', type=int, default=[4, 16, 32, 64, 128, 256, 512, 1024, 2048])
     ap.add_argument('--repeats', type=int, default=1)
     ap.add_argument('--local-ratio', type=float, default=0.5)
     ap.add_argument('--pebs-load-period', type=int, default=499)
+    ap.add_argument('--pmd-min-samples', type=int, default=4)
+    ap.add_argument('--pmd-collision-pct', type=int, default=200)
+    ap.add_argument('--pmd-local-span', type=int, default=16)
+    ap.add_argument('--pmd-collapse-guard', type=int, choices=[0, 1], default=0)
     ap.add_argument('--age-split', type=int, choices=[0, 1], default=None)
     ap.add_argument('--breakdown', action='store_true')
     ap.add_argument('--memcached-bin', default='/home/xwz/bench/bin/memcached')
@@ -215,22 +230,66 @@ def main():
     ap.add_argument('--client-threads', type=int, default=8)
     ap.add_argument('--user', default='xwz')
     args = ap.parse_args()
+    for pol in args.policies:
+        if pol not in POLICIES:
+            raise ValueError(f'unknown policy: {pol} (allowed: {sorted(POLICIES)})')
 
     outdir = Path(args.output)
     outdir.mkdir(parents=True, exist_ok=True)
-    rows, adc_all, cost_all = [], [], []
-    for max_kb in args.max_pages:
-        for policy in args.policies:
-            for rep in range(1, args.repeats + 1):
-                row, adc_r, cost_r = run_one(args, max_kb, policy, rep, outdir)
-                rows.append(row)
-                adc_all.extend(adc_r)
-                cost_all.extend(cost_r)
+    base_knobs = {
+        T/'khugepaged/scan_sleep_millisecs': 100,
+        T/'khugepaged/pages_to_scan': 8192,
+        D/'apt_reclaim': 'Y', D/'reclaim_mode': 1, D/'bypass_swapcache': 'Y',
+        D/'retain_mthp_swapcache': 'N', D/'targeted_collapse_mode': 0,
+        D/'coalesce_mode': 0, D/'mthp_cooldown_ms': 1000, D/'mthp_density_pct': 75,
+        D/'mthp_prefetch_feedback': 0, D/'mthp_recheck_delay_ms': 200,
+        D/'mthp_recheck_budget_pct': 25, D/'mthp_split_min_samples': 1,
+        D/'mthp_split_max_hot_pct': 50, D/'mthp_split_min_cold_pct': 50,
+        D/'mthp_split_min_order': 0, D/'mthp_split_stream_exempt': 1,
+        D/'joint_stream_relax_mode': 2, D/'joint_task_stream_runs': 3,
+        D/'mthp_pmd_min_samples': args.pmd_min_samples,
+        D/'mthp_pmd_collision_pct': args.pmd_collision_pct,
+        D/'mthp_pmd_local_span': args.pmd_local_span,
+        D/'mthp_pmd_collapse_guard': 'Y' if args.pmd_collapse_guard else 'N',
+    }
+    for k, v in base_knobs.items():
+        if k.exists():
+            put(k, v)
+    meta = dict(
+        uname=os.uname().release,
+        args={k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
+        knobs=read_knobs(list(base_knobs.keys()) + [D/'effective_order_mask', D/'joint_cold_ro_swapcache', PC]),
+    )
+    (outdir / 'run_meta.json').write_text(json.dumps(meta, indent=2) + '\n')
 
-    with (outdir / 'sweep.csv').open('w', newline='') as f:
-        w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
-        w.writeheader()
-        w.writerows(rows)
+    rows, adc_all, cost_all = [], [], []
+    csv_path = outdir / 'sweep.csv'
+    write_header = not csv_path.exists()
+    try:
+        for max_kb in args.max_pages:
+            for policy in args.policies:
+                for rep in range(1, args.repeats + 1):
+                    row, adc_r, cost_r = run_one(args, max_kb, policy, rep, outdir)
+                    rows.append(row)
+                    adc_all.extend(adc_r)
+                    cost_all.extend(cost_r)
+                    with csv_path.open('a', newline='') as f:
+                        w = csv.DictWriter(f, fieldnames=list(row.keys()))
+                        if write_header:
+                            w.writeheader()
+                            write_header = False
+                        w.writerow(row)
+                        f.flush()
+    finally:
+        if (D/'retain_mthp_swapcache').exists():
+            put(D/'retain_mthp_swapcache', 'N')
+        if (D/'joint_cold_ro_swapcache').exists():
+            put(D/'joint_cold_ro_swapcache', 0)
+        if (D/'bypass_swapcache').exists():
+            put(D/'bypass_swapcache', 'Y')
+        if PC.exists():
+            put(PC, 3)
+
     if args.breakdown and adc_all:
         with (outdir / 'adc_breakdown.csv').open('w', newline='') as f:
             w = csv.DictWriter(f, fieldnames=list(adc_all[0].keys()))
@@ -241,7 +300,7 @@ def main():
             w = csv.DictWriter(f, fieldnames=list(cost_all[0].keys()))
             w.writeheader()
             w.writerows(cost_all)
-    print(f'Wrote {outdir / "sweep.csv"} ({len(rows)} rows)')
+    print(f'Wrote {csv_path} ({len(rows)} rows)')
 
 
 if __name__ == '__main__':

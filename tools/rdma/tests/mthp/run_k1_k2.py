@@ -2,6 +2,7 @@
 """Runner for Killer Experiments K1 (Scan->Point->Scan vs O1/plan2/O4) and K2 (Concurrent Scan+Point)."""
 import argparse
 import csv
+import json
 import os
 from pathlib import Path
 import pwd
@@ -15,10 +16,50 @@ D = Path('/sys/kernel/debug/hermit')
 T = Path('/sys/kernel/mm/transparent_hugepage')
 WR = Path('/sys/module/rswap_client/parameters/wr_stats')
 CG = Path('/sys/fs/cgroup')
+PC = Path('/proc/sys/vm/page-cluster')
+SDB6 = Path('/sys/class/block/sdb6/stat')
+
+# (joint_ctl, anon_cap, pebs, split, age_split, collapse, recheck, cold_ro, bypass, pc)
+K12_POLICIES = {
+    'static':       (0, 0, 0, 0, 0, 0, 0, 0, 'Y', 3),
+    'hermit-sc':    (0, 0, 0, 0, 0, 0, 0, 0, 'N', 0),
+    'plan2':        (1, 0, 0, 0, 0, 0, 0, 0, 'Y', 3),
+    'plan2-ac':     (1, 1, 0, 0, 0, 0, 0, 0, 'Y', 3),
+    'plan2-coldro': (1, 1, 0, 0, 0, 0, 0, 1, 'Y', 3),
+    'split-only':   (1, 1, 1, 1, 1, 0, 0, 0, 'Y', 3),
+    'split-coldro': (1, 1, 1, 1, 1, 0, 0, 1, 'Y', 3),
+    'full-all':     (1, 1, 1, 1, 1, 1, 1, 0, 'Y', 3),
+    'o4-4k':        (0, 0, 0, 0, 0, 0, 0, 0, 'Y', 3),
+    'o4-16k':       (0, 0, 0, 0, 0, 0, 0, 0, 'Y', 3),
+}
 
 
 def put(path, value):
     path.write_text(str(value) + '\n')
+
+
+def parse_wr_stats(text):
+    wr_by_order = {}
+    wr_by_batch = {}
+    all_rows = []
+    section = 'order'
+    for line in text.splitlines():
+        if line.startswith('order '):
+            section = 'order'
+            continue
+        if line.startswith('pages '):
+            section = 'batch'
+            continue
+        if line and line[0].isdigit():
+            p = line.split()
+            vals = list(map(int, p[1:]))
+            all_rows.append(vals)
+            if section == 'order':
+                wr_by_order[p[0]] = vals
+            else:
+                wr_by_batch[p[0]] = vals
+    totals = [sum(c) for c in zip(*all_rows)] if all_rows else [0, 0, 0, 0]
+    return wr_by_order, wr_by_batch, totals
 
 
 def set_max_order_only(max_kb):
@@ -32,13 +73,18 @@ def set_max_order_only(max_kb):
 
 
 def configure_policy(max_kb, policy_name, args):
-    # policy_name: static, plan2, full-all, o4-4k, o4-16k
+    if policy_name not in K12_POLICIES:
+        raise ValueError(f'unknown policy: {policy_name} (allowed: {sorted(K12_POLICIES)})')
+    jc, anon_cap, pebs, sp, age_sp, col, rec, cold_ro, bypass, pc = K12_POLICIES[policy_name]
     set_max_order_only(max_kb)
-    is_full = policy_name == 'full-all'
-    is_plan2 = policy_name in ('plan2', 'full-all')
-    put(D/'joint_ctl_enable', 1 if is_plan2 else 0)
+    put(D/'bypass_swapcache', bypass)
+    if (D/'joint_cold_ro_swapcache').exists():
+        put(D/'joint_cold_ro_swapcache', cold_ro)
+    if PC.exists():
+        put(PC, pc)
+    put(D/'joint_ctl_enable', jc)
     if (D/'joint_anon_cap_enable').exists():
-        put(D/'joint_anon_cap_enable', 1 if is_full else 0)
+        put(D/'joint_anon_cap_enable', anon_cap)
     if (D/'mthp_age_split_enable').exists():
         put(D/'mthp_age_split_enable', 0)
     put(D/'mthp_recheck_enable', 0)
@@ -47,14 +93,16 @@ def configure_policy(max_kb, policy_name, args):
     put(D/'mthp_pebs_enable', 0)
     if (D/'mthp_pebs_load_period').exists():
         put(D/'mthp_pebs_load_period', args.pebs_load_period)
-    if is_full:
+    if pebs:
         put(D/'mthp_pebs_enable', 1)
-        if max_kb >= 16:
-            put(D/'mthp_collapse_orders', 20 if max_kb >= 64 else 4)
-            put(D/'mthp_split_enable', 1)
-            put(D/'mthp_recheck_enable', 1)
-        if max_kb >= 64 and (D/'mthp_age_split_enable').exists():
-            put(D/'mthp_age_split_enable', 1)
+    if col and max_kb >= 16:
+        put(D/'mthp_collapse_orders', 20 if max_kb >= 64 else 4)
+    if sp and max_kb >= 16:
+        put(D/'mthp_split_enable', 1)
+    if rec and max_kb >= 16:
+        put(D/'mthp_recheck_enable', 1)
+    if age_sp and max_kb >= 64 and (D/'mthp_age_split_enable').exists():
+        put(D/'mthp_age_split_enable', 1)
 
 
 def snapshot(cg):
@@ -66,15 +114,7 @@ def snapshot(cg):
             stats['merge' + f[0]] = int(f[2])
         elif len(f) == 2:
             stats[f[0]] = int(f[1])
-    wr_rows = {}
-    all_rows = []
-    for line in WR.read_text().splitlines():
-        if line and line[0].isdigit():
-            p = line.split()
-            vals = list(map(int, p[1:]))
-            wr_rows[p[0]] = vals
-            all_rows.append(vals)
-    totals = [sum(c) for c in zip(*all_rows)] if all_rows else [0, 0, 0, 0]
+    wr_rows, _, totals = parse_wr_stats(WR.read_text())
     for k, v in zip(('write_wrs', 'read_wrs', 'write_bytes', 'read_bytes'), totals):
         stats[k] = v
     for ok in ('0', '2', '4', '9'):
@@ -255,7 +295,16 @@ def main():
     parsed = []
     for item in args.configs:
         lbl, kb, pol = item.split(':')
+        if pol not in K12_POLICIES:
+            raise ValueError(f'unknown policy: {pol} (allowed: {sorted(K12_POLICIES)})')
         parsed.append((lbl, int(kb), pol))
+
+    meta = dict(
+        uname=os.uname().release,
+        args={k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
+        knobs={k.name: k.read_text().strip() for k in base_knobs if k.exists()},
+    )
+    (args.output / f'{args.mode}_meta.json').write_text(json.dumps(meta, indent=2) + '\n')
 
     csv_path = args.output / f'{args.mode}.csv'
     fieldnames = ['mode', 'label', 'max_kb', 'policy', 'rep', 'total_sec', 'p12_sec',
@@ -264,18 +313,26 @@ def main():
                   'splits', 'pmd_splits', 'pmd_no_col', 'age_ok', 'rd_mib_o0', 'rd_mib_o9']
     write_header = not csv_path.exists()
     rng = random.Random(20261207)
-    with csv_path.open('a', newline='') as f:
-        w = csv.DictWriter(f, fieldnames=fieldnames)
-        if write_header:
-            w.writeheader()
-            f.flush()
-        for rep in range(1, args.repeats + 1):
-            order = list(parsed)
-            rng.shuffle(order)
-            for lbl, kb, pol in order:
-                row = run_one(args, args.mode, lbl, kb, pol, rep, args.output)
-                w.writerow(row)
+    try:
+        with csv_path.open('a', newline='') as f:
+            w = csv.DictWriter(f, fieldnames=fieldnames)
+            if write_header:
+                w.writeheader()
                 f.flush()
+            for rep in range(1, args.repeats + 1):
+                order = list(parsed)
+                rng.shuffle(order)
+                for lbl, kb, pol in order:
+                    row = run_one(args, args.mode, lbl, kb, pol, rep, args.output)
+                    w.writerow(row)
+                    f.flush()
+    finally:
+        if (D/'joint_cold_ro_swapcache').exists():
+            put(D/'joint_cold_ro_swapcache', 0)
+        if (D/'bypass_swapcache').exists():
+            put(D/'bypass_swapcache', 'Y')
+        if PC.exists():
+            put(PC, 3)
 
 
 if __name__ == '__main__':

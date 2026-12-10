@@ -38,14 +38,13 @@ inline struct rswap_rdma_queue *get_rdma_queue(unsigned int cpu,
  * RDMA connection initialization
  */
 int main(int argc, char *argv[]) {
-  struct sockaddr_in6 addr;
+  struct addrinfo hints = {}, *address = NULL;
   struct rdma_cm_event *event = NULL;
   struct rdma_cm_id *listener = NULL;
   struct rdma_event_channel *ec = NULL;
 
   int mem_size_in_gb;
   uint16_t port = 0;
-  char ip_str[INET_ADDRSTRLEN];
 
   if (argc < 5) {
     printf(
@@ -53,34 +52,66 @@ int main(int argc, char *argv[]) {
         argv[0]);
     exit(-1);
   }
-  strcpy(ip_str, argv[1]);
-  port = atoi(argv[2]);
-  mem_size_in_gb = atoi(argv[3]);
-  region_num = mem_size_in_gb / REGION_SIZE_GB;
-  online_cores = atoi(argv[4]);
+  char *endptr = NULL;
+  long port_val = strtol(argv[2], &endptr, 10);
+  if (!argv[2][0] || *endptr != '\0' || port_val < 1 || port_val > 65535) {
+    fprintf(stderr, "Invalid port '%s' (expected 1..65535).\n", argv[2]);
+    return EXIT_FAILURE;
+  }
+  port = (uint16_t)port_val;
+
+  long mem_gb_val = strtol(argv[3], &endptr, 10);
+  if (!argv[3][0] || *endptr != '\0' || mem_gb_val < (long)REGION_SIZE_GB ||
+      (mem_gb_val % (long)REGION_SIZE_GB) != 0 ||
+      (size_t)(mem_gb_val / (long)REGION_SIZE_GB) > MAX_REGION_NUM) {
+    fprintf(stderr,
+            "Invalid memory size '%s' GB (expected multiple of %zu in [%zu, %zu]).\n",
+            argv[3], (size_t)REGION_SIZE_GB, (size_t)REGION_SIZE_GB,
+            (size_t)(REGION_SIZE_GB * MAX_REGION_NUM));
+    return EXIT_FAILURE;
+  }
+  mem_size_in_gb = (int)mem_gb_val;
+  region_num = (size_t)mem_size_in_gb / REGION_SIZE_GB;
+
+  long cores_val = strtol(argv[4], &endptr, 10);
+  if (!argv[4][0] || *endptr != '\0' || cores_val < 1 || cores_val > 1024) {
+    fprintf(stderr, "Invalid online_cores '%s' (expected 1..1024).\n", argv[4]);
+    return EXIT_FAILURE;
+  }
+  online_cores = (int)cores_val;
   rdma_num_queues = online_cores * NUM_QP_TYPE;
 
-  fprintf(stderr, "%s, trying to bind to %s:%d.\n", __func__, ip_str, port);
+  fprintf(stderr, "%s, trying to bind to %s:%d.\n", __func__, argv[1], port);
 
-  memset(&addr, 0, sizeof(addr));
-  addr.sin6_family = AF_INET6;
-  inet_pton(AF_INET6, ip_str, &addr.sin6_addr);
-  addr.sin6_port = htons(port);
+  hints.ai_flags = AI_NUMERICHOST | AI_NUMERICSERV;
+  hints.ai_socktype = SOCK_STREAM;
+  int gai_ret = getaddrinfo(argv[1], argv[2], &hints, &address);
+  if (gai_ret != 0) {
+    fprintf(stderr, "getaddrinfo failed for %s:%s: %s.\n", argv[1], argv[2],
+            gai_strerror(gai_ret));
+    return EXIT_FAILURE;
+  }
 
   ec = rdma_create_event_channel();
   if (!ec) {
     fprintf(stderr, "rdma_create_event_channel failed %p.\n", ec);
+    freeaddrinfo(address);
+    return EXIT_FAILURE;
   }
   if (rdma_create_id(ec, &listener, NULL, RDMA_PS_TCP)) {
     fprintf(stderr, "rdma_create_id failed.\n");
+    freeaddrinfo(address);
+    return EXIT_FAILURE;
   }
-  int ret = 0;
-  if (rdma_bind_addr(listener, (struct sockaddr *)&addr)) {
-
-    fprintf(stderr, "rdma_bind_addr failed %d.\n", ret);
+  int bind_status = rdma_bind_addr(listener, address->ai_addr);
+  freeaddrinfo(address);
+  if (bind_status) {
+    perror("rdma_bind_addr");
+    return EXIT_FAILURE;
   }
   if (rdma_listen(listener, 10)) {
     fprintf(stderr, "rdma_listen failed,return non-zero\n");
+    return EXIT_FAILURE;
   }
   port = ntohs(rdma_get_src_port(listener));
   fprintf(stderr, "listening on port %d.\n", port);

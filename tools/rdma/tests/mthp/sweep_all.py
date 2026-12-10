@@ -15,25 +15,65 @@ D = Path('/sys/kernel/debug/hermit')
 T = Path('/sys/kernel/mm/transparent_hugepage')
 WR = Path('/sys/module/rswap_client/parameters/wr_stats')
 CG = Path('/sys/fs/cgroup')
+PC = Path('/proc/sys/vm/page-cluster')
+SDB6 = Path('/sys/class/block/sdb6/stat')
 
 MAX_PAGES_KB = (4, 16, 32, 64, 128, 256, 512, 1024, 2048)
 
-# (joint_ctl, split_enable, collapse_enable, recheck_enable, pebs_enable, age_split, anon_cap)
+# (joint_ctl, split_enable, collapse_enable, recheck_enable, pebs_enable,
+#  age_split, anon_cap, cold_ro_mode, retain_mthp, bypass_swapcache, page_cluster)
 POLICIES = {
-    'static':         (0, 0, 0, 0, 0, 0, 0),
-    'plan2':          (1, 0, 0, 0, 0, 0, 0),
-    'plan2-ac':       (1, 0, 0, 0, 0, 0, 1),
-    'residency-only': (0, 1, 0, 0, 1, 1, 0),
-    'residency-full': (0, 1, 1, 1, 1, 1, 0),
-    'split-only':     (1, 1, 0, 0, 1, 1, 1),
-    'full':           (1, 1, 1, 1, 1, 0, 0),
-    'full-age':       (1, 1, 1, 1, 1, 1, 0),
-    'full-all':       (1, 1, 1, 1, 1, 1, 1),
+    'static':              (0, 0, 0, 0, 0, 0, 0, 0, 'N', 'Y', 3),
+    'hermit-sc':           (0, 0, 0, 0, 0, 0, 0, 0, 'N', 'N', 0),
+    'plan2':               (1, 0, 0, 0, 0, 0, 0, 0, 'N', 'Y', 3),
+    'plan2-ac':            (1, 0, 0, 0, 0, 0, 1, 0, 'N', 'Y', 3),
+    'plan2-coldro':        (1, 0, 0, 0, 0, 0, 1, 1, 'N', 'Y', 3),
+    'plan2-coldro-retain': (1, 0, 0, 0, 0, 0, 1, 1, 'Y', 'Y', 3),
+    'residency-only':      (0, 1, 0, 0, 1, 1, 0, 0, 'N', 'Y', 3),
+    'residency-full':      (0, 1, 1, 1, 1, 1, 0, 0, 'N', 'Y', 3),
+    'split-only':          (1, 1, 0, 0, 1, 1, 1, 0, 'N', 'Y', 3),
+    'split-coldro':        (1, 1, 0, 0, 1, 1, 1, 1, 'N', 'Y', 3),
+    'split-coldro-retain': (1, 1, 0, 0, 1, 1, 1, 1, 'Y', 'Y', 3),
+    'full':                (1, 1, 1, 1, 1, 0, 0, 0, 'N', 'Y', 3),
+    'full-age':            (1, 1, 1, 1, 1, 1, 0, 0, 'N', 'Y', 3),
+    'full-all':            (1, 1, 1, 1, 1, 1, 1, 0, 'N', 'Y', 3),
+    'full-coldro':         (1, 1, 1, 1, 1, 1, 1, 1, 'N', 'Y', 3),
 }
 
 
 def put(path, value):
     path.write_text(str(value) + '\n')
+
+
+def parse_wr_stats(text):
+    wr_by_order = {}
+    wr_by_batch = {}
+    rows = []
+    section = 'order'
+    for line in text.splitlines():
+        if line.startswith('order '):
+            section = 'order'
+            continue
+        if line.startswith('pages '):
+            section = 'batch'
+            continue
+        if line and line[0].isdigit():
+            parts = line.split()
+            vals = list(map(int, parts[1:]))
+            rows.append(vals)
+            if section == 'order':
+                wr_by_order[parts[0]] = vals
+            else:
+                wr_by_batch[parts[0]] = vals
+    totals = [sum(col) for col in zip(*rows)] if rows else [0, 0, 0, 0]
+    return wr_by_order, wr_by_batch, totals
+
+
+def read_sdb6_writes():
+    if not SDB6.exists():
+        return 0
+    parts = SDB6.read_text().split()
+    return int(parts[6]) if len(parts) > 6 else 0
 
 
 def setting(path):
@@ -57,16 +97,12 @@ def snapshot(cg):
             fields = line.split()
             if len(fields) == 2:
                 stats['recheck_' + fields[0]] = int(fields[1])
-    wr = WR.read_text()
-    wr_by_order = {}
-    rows = []
-    for line in wr.splitlines():
-        if line and line[0].isdigit():
-            parts = line.split()
-            vals = list(map(int, parts[1:]))
-            wr_by_order[parts[0]] = vals
-            rows.append(vals)
-    totals = [sum(col) for col in zip(*rows)] if rows else [0, 0, 0, 0]
+    if (D/'joint_cold_ro_stats').exists():
+        for line in (D/'joint_cold_ro_stats').read_text().splitlines():
+            fields = line.split()
+            if len(fields) == 2:
+                stats['cr_' + fields[0]] = int(fields[1])
+    wr_by_order, wr_by_batch, totals = parse_wr_stats(WR.read_text())
     for key, value in zip(('write_wrs', 'read_wrs', 'write_bytes', 'read_bytes'), totals):
         stats[key] = value
     for ord_k in ('0', '2', '4', '9'):
@@ -75,6 +111,7 @@ def snapshot(cg):
         stats[f'wr_wrs_o{ord_k}'] = v[0]
         stats[f'rd_bytes_o{ord_k}'] = v[3]
         stats[f'wr_bytes_o{ord_k}'] = v[2]
+    stats['sdb6_writes'] = read_sdb6_writes()
     kp_col = T / 'khugepaged/pages_collapsed'
     if kp_col.exists():
         stats['pages_collapsed'] = int(kp_col.read_text().strip())
@@ -83,8 +120,10 @@ def snapshot(cg):
             stats['thp_collapse_alloc'] = int(line.split()[1])
             break
     events = dict(line.split() for line in (cg/'memory.events').read_text().splitlines())
-    return dict(stats=stats, events=events, wr_by_order=wr_by_order,
+    swap_peak = int((cg/'memory.swap.peak').read_text()) if (cg/'memory.swap.peak').exists() else 0
+    return dict(stats=stats, events=events, wr_by_order=wr_by_order, wr_by_batch=wr_by_batch,
                 swap=int((cg/'memory.swap.current').read_text()),
+                swap_peak=swap_peak,
                 memory=int((cg/'memory.current').read_text()))
 
 
@@ -102,12 +141,21 @@ def wait_marker(proc, log, marker, timeout=600, interval=0.1):
 
 
 def configure_max_page(max_kb, policy_name, pebs_period=None, age_split_override=None):
-    jc, sp, col, rec, pebs, age_sp, anon_cap = POLICIES[policy_name]
+    if policy_name not in POLICIES:
+        raise ValueError(f'unknown policy: {policy_name} (allowed: {sorted(POLICIES)})')
+    jc, sp, col, rec, pebs, age_sp, anon_cap, cold_ro, retain, bypass, pc = POLICIES[policy_name]
     if age_split_override is not None and sp:
         age_sp = age_split_override
     max_order = (max_kb // 4).bit_length() - 1
     mask = ((1 << (max_order + 1)) - 1) & ~2
     put(D/'remote_order_mask', hex(mask))
+    put(D/'bypass_swapcache', bypass)
+    if (D/'retain_mthp_swapcache').exists():
+        put(D/'retain_mthp_swapcache', retain)
+    if (D/'joint_cold_ro_swapcache').exists():
+        put(D/'joint_cold_ro_swapcache', cold_ro)
+    if PC.exists():
+        put(PC, pc)
     put(T/'enabled', 'always' if max_kb >= 2048 else 'never')
     for p in T.glob('hugepages-*kB/enabled'):
         sz = int(re.search(r'hugepages-(\d+)kB', p.parent.name)[1])
@@ -253,11 +301,19 @@ def run_cell(args, app, max_kb, policy, rep, outdir):
             thp_col_alloc=delta.get('thp_collapse_alloc', 0),
             rd_wrs_o0=delta.get('rd_wrs_o0', 0),
             rd_wrs_o9=delta.get('rd_wrs_o9', 0),
+            ro_to_cache=delta.get('cr_ro_to_cache', 0),
+            wr_direct_o0=delta.get('cr_wr_direct_o0', 0),
+            stream_direct=delta.get('cr_stream_direct', 0),
+            cache_hits=delta.get('cr_cache_hits', 0),
+            clean_reclaim_pages=delta.get('cr_clean_reclaim_pages', 0),
+            swap_peak_mib=round(after.get('swap_peak', 0) / 1048576.0, 1),
+            sdb6_writes=delta.get('sdb6_writes', 0),
         )
-        print(f'{app:10s} {max_kb:4d}K {policy:8s} r{rep}: rate={rate:10.2f} sec={run_sec:6.2f} '
+        print(f'{app:10s} {max_kb:4d}K {policy:12s} r{rep}: rate={rate:10.2f} sec={run_sec:6.2f} '
               f'p99={p99:7.1f} rd={row["read_mib"]:7.1f}M wr={row["write_mib"]:7.1f}M '
-              f'sp={row["splits"]:4d}(pmd={row["pmd_splits"]:3d},nc={row["pmd_no_col"]:4d},ag={row["age_ok"]:3d},no={row["split_no_ord"]:4d}) '
-              f'mg={row["merges"]:4d} col={row["pages_col"]:3d}(blk={row["pmd_col_blk"]:3d}) o9r={row["rd_wrs_o9"]:5d}', flush=True)
+              f'sp={row["splits"]:4d}(pmd={row["pmd_splits"]:3d},ag={row["age_ok"]:3d}) '
+              f'roC={row["ro_to_cache"]:7d} cln={row["clean_reclaim_pages"]:7d} '
+              f'o9r={row["rd_wrs_o9"]:5d} swpPk={row["swap_peak_mib"]:6.1f}M sdb6={row["sdb6_writes"]}', flush=True)
         return row
     finally:
         if proc and proc.poll() is None:
@@ -269,12 +325,13 @@ def run_cell(args, app, max_kb, policy, rep, outdir):
             pass
 
 
-def main():
+def build_arg_parser():
     ap = argparse.ArgumentParser()
     ap.add_argument('--output', type=Path, required=True)
     ap.add_argument('--apps', nargs='+',
                     default=['rocks', 'faiss', 'silo', 'gapbs-bc', 'gapbs-sssp', 'seq'])
-    ap.add_argument('--policies', nargs='+', default=['static', 'plan2', 'full'])
+    ap.add_argument('--policies', nargs='+',
+                    default=['hermit-sc', 'static', 'plan2-ac', 'plan2-coldro', 'split-coldro'])
     ap.add_argument('--max-pages', nargs='+', type=int, default=list(MAX_PAGES_KB))
     ap.add_argument('--repeats', type=int, default=2)
     ap.add_argument('--local-ratio', type=float, default=0.5)
@@ -286,7 +343,8 @@ def main():
     ap.add_argument('--pmd-max-cap', type=int, default=2)
     ap.add_argument('--pmd-min-samples', type=int, default=4)
     ap.add_argument('--pmd-collision-pct', type=int, default=200)
-    ap.add_argument('--pmd-collapse-guard', type=int, choices=(0, 1), default=1)
+    ap.add_argument('--pmd-local-span', type=int, default=16)
+    ap.add_argument('--pmd-collapse-guard', type=int, choices=(0, 1), default=0)
     ap.add_argument('--task-stream-runs', type=int, default=3)
     ap.add_argument('--age-split', type=int, choices=(0, 1), default=None)
     ap.add_argument('--rocks-ops', type=int, default=1000000)
@@ -294,7 +352,26 @@ def main():
     ap.add_argument('--silo-sec', type=int, default=10)
     ap.add_argument('--cpus', default='0-7')
     ap.add_argument('--user', default=os.environ.get('SUDO_USER', 'xwz'))
+    return ap
+
+
+def read_knobs(paths):
+    out = {}
+    for p in paths:
+        if p.exists():
+            try:
+                out[p.name] = p.read_text().strip()
+            except OSError:
+                pass
+    return out
+
+
+def main():
+    ap = build_arg_parser()
     args = ap.parse_args()
+    for pol in args.policies:
+        if pol not in POLICIES:
+            raise ValueError(f'unknown policy: {pol} (allowed: {sorted(POLICIES)})')
 
     args.output.mkdir(parents=True, exist_ok=True)
     base_knobs = {
@@ -310,6 +387,7 @@ def main():
         D/'mthp_pmd_split_max_cap': args.pmd_max_cap,
         D/'mthp_pmd_min_samples': args.pmd_min_samples,
         D/'mthp_pmd_collision_pct': args.pmd_collision_pct,
+        D/'mthp_pmd_local_span': args.pmd_local_span,
         D/'mthp_pmd_collapse_guard': 'Y' if args.pmd_collapse_guard else 'N',
         D/'joint_task_stream_runs': args.task_stream_runs,
         D/'mthp_split_stream_exempt': args.stream_exempt,
@@ -319,6 +397,13 @@ def main():
         if k.exists():
             put(k, v)
 
+    meta = dict(
+        uname=os.uname().release,
+        args={k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
+        knobs=read_knobs(list(base_knobs.keys()) + [D/'effective_order_mask', D/'joint_cold_ro_swapcache', PC]),
+    )
+    (args.output / 'run_meta.json').write_text(json.dumps(meta, indent=2) + '\n')
+
     csv_path = args.output / 'sweep.csv'
     fieldnames = ['app', 'max_kb', 'policy', 'rep', 'ready_mib', 'limit_mib', 'local_pct',
                   'rate', 'run_sec', 'p99_us', 'read_mib', 'write_mib', 'read_wrs',
@@ -326,21 +411,33 @@ def main():
                   'pmd_splits', 'pmd_nosample', 'evictions', 'age_large', 'age_sparse',
                   'age_pmd', 'age_enq', 'age_proc', 'age_ok', 'pmd_cap_skip',
                   'pmd_no_col', 'pmd_col_blk', 'split_no_ord', 'pages_col',
-                  'thp_col_alloc', 'rd_wrs_o0', 'rd_wrs_o9']
+                  'thp_col_alloc', 'rd_wrs_o0', 'rd_wrs_o9',
+                  'ro_to_cache', 'wr_direct_o0', 'stream_direct', 'cache_hits',
+                  'clean_reclaim_pages', 'swap_peak_mib', 'sdb6_writes']
     write_header = not csv_path.exists()
-    with csv_path.open('a', newline='') as f:
-        w = csv.DictWriter(f, fieldnames=fieldnames)
-        if write_header:
-            w.writeheader()
-            f.flush()
-        for app in args.apps:
-            for max_kb in args.max_pages:
-                for rep in range(1, args.repeats + 1):
-                    pols = args.policies if rep % 2 else list(reversed(args.policies))
-                    for pol in pols:
-                        row = run_cell(args, app, max_kb, pol, rep, args.output)
-                        w.writerow(row)
-                        f.flush()
+    try:
+        with csv_path.open('a', newline='') as f:
+            w = csv.DictWriter(f, fieldnames=fieldnames)
+            if write_header:
+                w.writeheader()
+                f.flush()
+            for app in args.apps:
+                for max_kb in args.max_pages:
+                    for rep in range(1, args.repeats + 1):
+                        pols = args.policies if rep % 2 else list(reversed(args.policies))
+                        for pol in pols:
+                            row = run_cell(args, app, max_kb, pol, rep, args.output)
+                            w.writerow(row)
+                            f.flush()
+    finally:
+        if (D/'retain_mthp_swapcache').exists():
+            put(D/'retain_mthp_swapcache', 'N')
+        if (D/'joint_cold_ro_swapcache').exists():
+            put(D/'joint_cold_ro_swapcache', 0)
+        if (D/'bypass_swapcache').exists():
+            put(D/'bypass_swapcache', 'Y')
+        if PC.exists():
+            put(PC, 3)
 
 
 if __name__ == '__main__':

@@ -1,3 +1,6 @@
+If:
+  PathMatch: linux-stable/.*
+
 CompileFlags:
   CompilationDatabase: linux-stable
   Remove:
@@ -7,6 +10,7 @@ CompileFlags:
     - -fno-allow-store-data-races
     - -fmin-function-alignment=16
     - -fconserve-stack
+    - -fzero-init-padding-bits=all
   Add:
     - -Wno-unknown-warning-option
     - -Wno-unused-command-line-argument
