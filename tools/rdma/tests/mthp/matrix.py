@@ -5,10 +5,13 @@ import json
 import os
 from pathlib import Path
 import pwd
+import random
 import re
 import signal
 import subprocess
 import time
+
+from protocol import MALLOC_ENV, order_total, apply_budget, calibrated_bytes, check_budget
 
 D = Path('/sys/kernel/debug/hermit')
 T = Path('/sys/kernel/mm/transparent_hugepage')
@@ -118,8 +121,7 @@ def wait_marker(proc, log, marker, timeout=600, interval=.1):
     raise TimeoutError(f'{marker} in {log}')
 
 
-def cell(args, app, arm, directory, knobs):
-    limits = {'phase': 179, 'rocks': 2203, 'faiss': 1764}
+def cell(args, app, arm, directory, knobs, limit_bytes):
     calls = {'phase': [args.phase], 'rocks': [args.rocks, '--run', args.data/'rocksdb-db'],
              'faiss': [args.faiss_python, args.faiss, '--index', args.data/'faiss-ivf.index',
                        '--nq', str(args.queries)]}
@@ -147,7 +149,7 @@ def cell(args, app, arm, directory, knobs):
     scan = {}
     try:
         env = dict(os.environ, HOME=user.pw_dir, OPENBLAS_NUM_THREADS='1', FAISS_THREADS='8',
-                   ROCKSDB_THREADS='8', ROCKSDB_OPS=str(args.ops), ROCKSDB_SCAN_KEYS='32')
+                   ROCKSDB_THREADS='8', ROCKSDB_OPS=str(args.ops), ROCKSDB_SCAN_KEYS='32', **MALLOC_ENV)
         log = directory/'application.log'
         with log.open('w') as out:
             proc = subprocess.Popen(['taskset', '-c', args.cpus, *calls[app]], env=env,
@@ -156,15 +158,16 @@ def cell(args, app, arm, directory, knobs):
         if args.scan_diagnostics and f'pid={proc.pid}' not in ready.split():
             raise RuntimeError(f'benchmark PID does not match the trace owner: {ready}')
         start = snapshot(cg)
+        if limit_bytes is None:
+            (directory/'ready.json').write_text(json.dumps(start, indent=2))
+            return calibrated_bytes(start, args.local_ratio)
         if args.scan_diagnostics:
             target = ScanHistogram(proc.pid)
             target.instance.mkdir()
             hist = target
             hist.prepare_sample()
             hist.command()
-        limit_bytes = (int(start['memory'] * args.local_ratio)
-                       if args.local_ratio is not None else (limits[app] << 20))
-        put(cg/'memory.max', limit_bytes)
+        apply_budget(cg, limit_bytes)
         if hist:
             scan['pressure'] = hist.stop(directory/'pressure.hist')
             hist.command(':clear')
@@ -185,7 +188,7 @@ def cell(args, app, arm, directory, knobs):
         record = dict(app=app, arm=arm, ready=ready, done=done, before_pressure=start,
                       before=before, after=after, delta=delta,
                       limit_mib=round(limit_bytes / (1 << 20), 2),
-                      local_ratio=args.local_ratio,
+                      local_ratio=args.local_ratio, limit_bytes=limit_bytes,
                       controls={str(p): setting(p) for p in knobs})
         record['scan_sleep_ms'] = int(setting(T/'khugepaged/scan_sleep_millisecs'))
         if hist:
@@ -195,8 +198,8 @@ def cell(args, app, arm, directory, knobs):
         if ('checksum_errors=0' not in done.split() or not delta['read_bytes'] or
                 int(after['events']['oom_kill']) or int(after['events']['oom'])):
             raise RuntimeError(f'failed correctness or RDMA check in {directory}')
-        print(app, arm, done, 'split', sum(delta[f'split{o}'] for o in (0, 2, 4)),
-              'merge', delta['merge2'] + delta['merge4'], flush=True)
+        print(app, arm, done, 'split', order_total(delta, 'split'),
+              'merge', order_total(delta, 'merge'), flush=True)
     finally:
         if proc and proc.poll() is None:
             proc.kill()
@@ -232,8 +235,17 @@ def main():
     ap.add_argument('--max-page-kb', type=int,
                     choices=(4, 16, 32, 64, 128, 256, 512, 1024, 2048), default=None)
     ap.add_argument('--joint-ctl', type=int, choices=(0, 1), default=1)
-    ap.add_argument('--local-ratio', type=float, default=None)
+    ap.add_argument('--seed', type=int, default=20261213)
+    group = ap.add_mutually_exclusive_group()
+    group.add_argument('--local-ratio', type=float, default=None)
+    group.add_argument('--budgets', type=Path)
     args = ap.parse_args()
+    limits = {'phase': 179 << 20, 'rocks': 2203 << 20, 'faiss': 1764 << 20}
+    if args.local_ratio is not None and not 0 < args.local_ratio <= 1:
+        ap.error('local ratio must be in (0, 1]')
+    if args.budgets:
+        limits = json.loads(args.budgets.read_text())
+    budgets = {app: check_budget(limits[app]) for app in args.apps}
     commands = {'phase': [args.phase], 'rocks': [args.rocks],
                 'faiss': [args.faiss, args.faiss_python]}
     for app in args.apps:
@@ -251,6 +263,9 @@ def main():
               D/'remote_order_mask': '0x3fd', D/'retain_mthp_swapcache': 'N',
               D/'targeted_collapse_mode': 0, D/'coalesce_mode': 0,
               D/'mthp_cooldown_ms': 1000, D/'mthp_density_pct': 75}
+    for key in ('mthp_age_split_enable', 'joint_cold_ro_swapcache', 'joint_anon_cap_enable'):
+        if (D/key).exists():
+            common[D/key] = 0
     if (D/'mthp_recheck_enable').exists():
         common[D/'mthp_recheck_delay_ms'] = args.recheck_delay_ms
         common[D/'mthp_recheck_budget_pct'] = args.recheck_budget_pct
@@ -276,9 +291,17 @@ def main():
     try:
         for p, v in common.items():
             put(p, v)
-        for app in args.apps:
-            for arm in args.arms:
-                cell(args, app, arm, args.output / (app + '-' + arm), knobs)
+        rng = random.Random(args.seed)
+        if args.local_ratio is not None:
+            for app in args.apps:
+                budgets[app] = cell(args, app, 'off', args.output / (app + '-calibration'),
+                                    knobs, None)
+        (args.output/'budgets.json').write_text(json.dumps(budgets, indent=2))
+        order = {app: rng.sample(args.arms, len(args.arms)) for app in args.apps}
+        (args.output/'order.json').write_text(json.dumps(order, indent=2))
+        for app, arms in order.items():
+            for arm in arms:
+                cell(args, app, arm, args.output / (app + '-' + arm), knobs, budgets[app])
     finally:
         for p, v in reversed(saved.items()):
             put(p, v)

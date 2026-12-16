@@ -10,6 +10,37 @@
 #include <unistd.h>
 
 namespace tier1 {
+// Exact for 0..63 ns, then 32 bins per octave. Report the inclusive
+// upper edge (at most 3.125% quantization); saturate only above 137 s.
+struct LatencyHistogram {
+  uint64_t bins[33 * 32] = {};
+  uint64_t count = 0;
+
+  void add_ns(uint64_t ns) {
+    unsigned shift = ns < 64 ? 0 : 58 - __builtin_clzll(ns);
+    ++bins[shift > 31 ? 33 * 32 - 1 : shift * 32 + (ns >> shift)];
+    ++count;
+  }
+
+  void merge(const LatencyHistogram &other) {
+    for (size_t i = 0; i < 33 * 32; ++i) bins[i] += other.bins[i];
+    count += other.count;
+  }
+
+  double percentile_us(unsigned pct) const {
+    if (!count) return 0;
+    uint64_t rank = (count * pct + 99) / 100;
+    for (unsigned i = 0; i < 33 * 32; ++i) {
+      if (rank <= bins[i]) {
+        unsigned shift = i < 64 ? 0 : i / 32 - 1;
+        return (((uint64_t(i - shift * 32) + 1) << shift) - 1) / 1000.0;
+      }
+      rank -= bins[i];
+    }
+    std::abort();
+  }
+};
+
 inline sigset_t signals() {
   sigset_t set;
   sigemptyset(&set);

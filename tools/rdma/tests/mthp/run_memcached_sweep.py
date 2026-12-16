@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
 """Memcached + memtier_benchmark 9-order sweep & 26-stage ADC/per-order breakdown."""
 import argparse
-import csv
 import json
+import math
+import re
 import os
 from pathlib import Path
 import pwd
-import re
 import socket
 import subprocess
 import time
 
-from sweep_all import CG, D, PC, POLICIES, T, configure_max_page, put, read_knobs, snapshot
+from protocol import MALLOC_ENV, order_total, per_op, CG, D, MAX_PAGES_KB, activate, add_protocol, execute, put
+from sweep_all import pressure, snapshot
 from run_breakdown import read_adc, read_swapin_cost
 
 
@@ -26,11 +27,81 @@ def wait_port(host, port, timeout=30):
     return False
 
 
+def shuffled_keys(n, seed):
+    # A coprime stride visits every key once, interleaving the Gaussian
+    # centre and tails even within a single slab. O(1) loader memory.
+    stride = max(1, round(n * 0.61803398875))
+    while math.gcd(stride, n) != 1:
+        stride += 1
+    for i in range(n):
+        yield 1 + (seed + i * stride) % n
+
+
+def load_keys(args):
+    suffix = b' 0 0 %d\r\n' % args.data_size + b'x' * args.data_size + b'\r\n'
+    with socket.create_connection(('127.0.0.1', args.port), timeout=30) as conn, \
+            conn.makefile('rb') as stream:
+        batch = []
+        for i, key in enumerate(shuffled_keys(args.keys, args.seed), 1):
+            batch.append(b'set hermit-%d' % key + suffix)
+            if len(batch) == 128 or i == args.keys:
+                conn.sendall(b''.join(batch))
+                for _ in batch:
+                    if stream.readline() != b'STORED\r\n':
+                        raise RuntimeError('memcached SET failed during load')
+                batch.clear()
+
+
+def stats(port):
+    with socket.create_connection(('127.0.0.1', port), timeout=10) as conn, \
+            conn.makefile('rb') as stream:
+        conn.sendall(b'stats\r\n')
+        result = {}
+        for line in stream:
+            if line == b'END\r\n':
+                return result
+            _, name, val = line.split(maxsplit=2)
+            if name in (b'evictions', b'curr_items', b'get_hits', b'get_misses', b'cmd_set'):
+                result[name.decode()] = int(val)
+    raise RuntimeError('incomplete memcached stats')
+
+
+def check_stats(before, after):
+    for name in ('evictions', 'get_misses'):
+        if after[name] != before[name]:
+            raise RuntimeError(f"memcached {name} changed: {before[name]} -> {after[name]}")
+    return sum(after[k] - before[k] for k in ('get_hits', 'cmd_set'))
+
+
+def run_client(args, seconds, output):
+    cmd = ['taskset', '-c', args.client_cpus, args.memtier_bin, '-s', '127.0.0.1',
+           '-p', str(args.port), '-P', 'memcache_binary',
+           '-t', str(args.client_threads), '-c', '16',
+           f'--ratio={args.set_get_ratio}', '--key-pattern=G:G', '--key-prefix=hermit-',
+           '--key-minimum=1', f'--key-maximum={args.keys}',
+           f'--key-stddev={args.key_stddev}', f'--key-median={args.keys // 2}',
+           '-d', str(args.data_size), f'--test-time={seconds}',
+           '--json-out-file', str(output), '--hide-histogram']
+    with output.with_suffix('.log').open('w') as log:
+        subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=seconds + 120)
+
+
 def parse_memtier_json(path):
     data = json.loads(Path(path).read_text())
     totals = data['ALL STATS']['Totals']
     gets = data['ALL STATS']['Gets']
-    ops = float(totals.get('Ops/sec', 0.0))
+    for suffix in ('', '/sec'):
+        counters = next((src for src in (gets, totals) if 'Misses' + suffix in src
+                         and 'Hits' + suffix in src), None)
+        if counters is not None:
+            if float(counters['Misses' + suffix]) != 0 or not float(counters['Hits' + suffix]) > 0:
+                raise RuntimeError(f'memtier misses or no hits in {path}')
+            break
+    else:
+        raise RuntimeError(f'missing Hits/Misses in {path}')
+    ops = float(totals['Ops/sec'])
+    if not ops > 0:
+        raise RuntimeError('empty memtier run')
     p99_ms = float(gets.get('Percentile Latencies', {}).get('p99.00', 0.0))
     if p99_ms == 0.0:
         p99_ms = float(totals.get('Percentile Latencies', {}).get('p99.00', 0.0))
@@ -38,8 +109,9 @@ def parse_memtier_json(path):
     return ops, p99_ms * 1000.0, avg_ms * 1000.0
 
 
-def run_one(args, max_kb, policy, rep, outdir):
-    configure_max_page(max_kb, policy, args.pebs_load_period, args.age_split)
+def run_one(args, cell, limit_bytes, record):
+    _, max_kb, policy, rep, _ = cell
+    outdir = args.output
     cg = CG / f'hermit-mc-{os.getpid()}-{max_kb}k-{policy}-r{rep}'
     user = pwd.getpwnam(args.user)
 
@@ -49,10 +121,8 @@ def run_one(args, max_kb, policy, rep, outdir):
         os.setgid(user.pw_gid)
         os.setuid(user.pw_uid)
 
-    cg.mkdir(exist_ok=True)
+    cg.mkdir()
     mc_log = outdir / f'memcached-{max_kb}k-{policy}-r{rep}.log'
-    load_log = outdir / f'load-{max_kb}k-{policy}-r{rep}.log'
-    run_log = outdir / f'run-{max_kb}k-{policy}-r{rep}.log'
     run_json = outdir / f'run-{max_kb}k-{policy}-r{rep}.json'
     mc_proc = None
     try:
@@ -65,64 +135,49 @@ def run_one(args, max_kb, policy, rep, outdir):
             '-c', '4096',
             '-o', 'modern',
         ]
+        if args.membind is not None:
+            mc_cmd[:0] = ['numactl', f'--membind={args.membind}']
+        record['cmd'] = mc_cmd
         with mc_log.open('w') as out:
-            mc_proc = subprocess.Popen(mc_cmd, preexec_fn=enter, stdout=out, stderr=subprocess.STDOUT)
+            mc_proc = subprocess.Popen(mc_cmd, env=dict(os.environ, **MALLOC_ENV),
+                                       preexec_fn=enter, stdout=out, stderr=subprocess.STDOUT)
         if not wait_port('127.0.0.1', args.port, timeout=20):
             raise RuntimeError(f'memcached failed to listen on {args.port}')
 
-        # Load phase (sequential keys 1..keys, 100% SET)
-        load_cmd = [
-            'taskset', '-c', args.client_cpus,
-            args.memtier_bin,
-            '-s', '127.0.0.1', '-p', str(args.port),
-            '-P', 'memcache_binary',
-            '-t', str(args.client_threads), '-c', '16',
-            '--ratio=1:0', '--key-pattern=P:P',
-            '--key-minimum=1', f'--key-maximum={args.keys}',
-            '-d', str(args.data_size),
-            f'-n', str(args.keys // (args.client_threads * 16)),
-            '--pipeline=16', '--hide-histogram',
-        ]
-        with load_log.open('w') as out:
-            subprocess.run(load_cmd, stdout=out, stderr=subprocess.STDOUT, check=True, timeout=300)
-
-        time.sleep(0.5)
+        load_keys(args)
+        loaded = record['loaded'] = stats(args.port)
+        if loaded['curr_items'] != args.keys or loaded['evictions']:
+            raise RuntimeError(f'incomplete load or evictions: {loaded}')
         start = snapshot(cg)
-        limit_bytes = int(start['memory'] * args.local_ratio)
-        put(cg / 'memory.max', limit_bytes)
-        time.sleep(1.0)
+        if mc_proc.poll() is not None:
+            raise RuntimeError('memcached exited during load')
+        if limit_bytes is None:
+            record['ready'] = start
+            return start
+        pressure(cg, start, limit_bytes, record)
+        if args.design == 'residency':
+            record['action'] = activate(cell)
 
+        if args.warmup_sec:
+            warm = run_json.with_name('warm-' + run_json.name)
+            run_client(args, args.warmup_sec, warm)
+            parse_memtier_json(warm)
+        initial = record['stats_before'] = stats(args.port)
+        check_stats(loaded, initial)
         if args.breakdown:
             put(D / 'adc_enable', 1)
             put(D / 'swapin_cost_enable', 1)
-        before = snapshot(cg)
+        before = record['before'] = snapshot(cg)
         adc_before = read_adc() if args.breakdown else None
         cost_before = read_swapin_cost() if args.breakdown else None
 
-        # Run phase: skewed Gaussian key distribution (hot working set + cold tail), 5% SET / 95% GET
         t0 = time.monotonic()
-        run_cmd = [
-            'taskset', '-c', args.client_cpus,
-            args.memtier_bin,
-            '-s', '127.0.0.1', '-p', str(args.port),
-            '-P', 'memcache_binary',
-            '-t', str(args.client_threads), '-c', '16',
-            '--ratio=1:19', '--key-pattern=G:G',
-            '--key-minimum=1', f'--key-maximum={args.keys}',
-            f'--key-stddev={args.key_stddev}',
-            f'--key-median={args.keys // 2}',
-            '-d', str(args.data_size),
-            f'--test-time={args.test_sec}',
-            '--json-out-file', str(run_json),
-            '--hide-histogram',
-        ]
-        with run_log.open('w') as out:
-            subprocess.run(run_cmd, stdout=out, stderr=subprocess.STDOUT, check=True, timeout=args.test_sec + 120)
+        run_client(args, args.test_sec, run_json)
         run_sec = time.monotonic() - t0
 
         adc_after = read_adc() if args.breakdown else None
         cost_after = read_swapin_cost() if args.breakdown else None
-        after = snapshot(cg)
+        after = record['after'] = snapshot(cg)
         if args.breakdown:
             put(D / 'adc_enable', 0)
             put(D / 'swapin_cost_enable', 0)
@@ -130,6 +185,8 @@ def run_one(args, max_kb, policy, rep, outdir):
         if int(after['events'].get('oom_kill', 0)) or int(after['events'].get('oom', 0)):
             raise RuntimeError(f'OOM in memcached {max_kb}k {policy}')
 
+        final = record['stats_after'] = stats(args.port)
+        ops = check_stats(initial, final)
         rate, p99_us, avg_us = parse_memtier_json(run_json)
         delta = {k: v - before['stats'].get(k, 0) for k, v in after['stats'].items()}
         row = dict(
@@ -143,17 +200,18 @@ def run_one(args, max_kb, policy, rep, outdir):
             write_mib=round(delta.get('write_bytes', 0) / (1 << 20), 2),
             read_wrs=delta.get('read_wrs', 0),
             write_wrs=delta.get('write_wrs', 0),
-            splits=sum(delta.get(f'split{o}', 0) for o in (0, 2, 4, 6, 9)),
-            merges=sum(delta.get(f'merge{o}', 0) for o in (0, 2, 4, 6, 9)),
+            splits=order_total(delta, 'split'), merges=order_total(delta, 'merge'),
+            **per_op(delta, ops),
             stream_skip=delta.get('split_stream_skip', 0),
             pmd_splits=delta.get('split_pmd_splits', 0),
+            pmd_pressure=delta.get('split_pmd_pressure', 0),
             pmd_no_col=delta.get('split_pmd_no_collision', 0),
             age_ok=delta.get('age_split_succeeded', 0),
             pages_col=delta.get('pages_collapsed', 0),
             rd_wrs_o0=delta.get('rd_wrs_o0', 0),
             rd_wrs_o9=delta.get('rd_wrs_o9', 0),
             ro_to_cache=delta.get('cr_ro_to_cache', 0),
-            wr_direct_o0=delta.get('cr_wr_direct_o0', 0),
+            wr_to_cache=delta.get('cr_wr_to_cache', 0),
             stream_direct=delta.get('cr_stream_direct', 0),
             cache_hits=delta.get('cr_cache_hits', 0),
             clean_reclaim_pages=delta.get('cr_clean_reclaim_pages', 0),
@@ -186,7 +244,8 @@ def run_one(args, max_kb, policy, rep, outdir):
                         order=order, size_kb=4 << order, faults=df, total_ns=dns,
                         avg_us=round(dns / df / 1000.0, 3),
                     ))
-        return row, adc_rows, cost_rows
+        row['limit_bytes'] = limit_bytes
+        return {'sweep.csv': [row], 'adc_breakdown.csv': adc_rows, 'order_cost.csv': cost_rows}
     finally:
         if mc_proc is not None and mc_proc.poll() is None:
             mc_proc.terminate()
@@ -203,18 +262,13 @@ def run_one(args, max_kb, policy, rep, outdir):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--output', required=True)
-    ap.add_argument('--policies', nargs='+',
-                    default=['hermit-sc', 'static', 'plan2-ac', 'plan2-coldro', 'split-coldro'])
-    ap.add_argument('--max-pages', nargs='+', type=int, default=[4, 16, 32, 64, 128, 256, 512, 1024, 2048])
+    ap.add_argument('--output', type=Path, required=True)
+    ap.add_argument('--policies', nargs='+')
+    ap.add_argument('--max-pages', nargs='+', type=int)
     ap.add_argument('--repeats', type=int, default=1)
-    ap.add_argument('--local-ratio', type=float, default=0.5)
-    ap.add_argument('--pebs-load-period', type=int, default=499)
-    ap.add_argument('--pmd-min-samples', type=int, default=4)
-    ap.add_argument('--pmd-collision-pct', type=int, default=200)
-    ap.add_argument('--pmd-local-span', type=int, default=16)
-    ap.add_argument('--pmd-collapse-guard', type=int, choices=[0, 1], default=0)
-    ap.add_argument('--age-split', type=int, choices=[0, 1], default=None)
+    ap.set_defaults(apps=['memcached'], default_caps=MAX_PAGES_KB,
+                    default_policies=['hermit-sc', 'static', 'plan2-ac', 'plan2-coldro', 'split-coldro'])
+    add_protocol(ap)
     ap.add_argument('--breakdown', action='store_true')
     ap.add_argument('--memcached-bin', default='/home/xwz/bench/bin/memcached')
     ap.add_argument('--memtier-bin', default='/usr/bin/memtier_benchmark')
@@ -223,6 +277,9 @@ def main():
     ap.add_argument('--keys', type=int, default=3200000)
     ap.add_argument('--data-size', type=int, default=1024)
     ap.add_argument('--key-stddev', type=int, default=400000)
+    ap.add_argument('--warmup-sec', type=int, default=5)
+    ap.add_argument('--set-get-ratio', default='1:19')
+    ap.add_argument('--membind', type=int, help='explicit NUMA node for numactl')
     ap.add_argument('--test-sec', type=int, default=20)
     ap.add_argument('--server-cpus', default='0-7')
     ap.add_argument('--server-threads', type=int, default=8)
@@ -230,77 +287,11 @@ def main():
     ap.add_argument('--client-threads', type=int, default=8)
     ap.add_argument('--user', default='xwz')
     args = ap.parse_args()
-    for pol in args.policies:
-        if pol not in POLICIES:
-            raise ValueError(f'unknown policy: {pol} (allowed: {sorted(POLICIES)})')
-
-    outdir = Path(args.output)
-    outdir.mkdir(parents=True, exist_ok=True)
-    base_knobs = {
-        T/'khugepaged/scan_sleep_millisecs': 100,
-        T/'khugepaged/pages_to_scan': 8192,
-        D/'apt_reclaim': 'Y', D/'reclaim_mode': 1, D/'bypass_swapcache': 'Y',
-        D/'retain_mthp_swapcache': 'N', D/'targeted_collapse_mode': 0,
-        D/'coalesce_mode': 0, D/'mthp_cooldown_ms': 1000, D/'mthp_density_pct': 75,
-        D/'mthp_prefetch_feedback': 0, D/'mthp_recheck_delay_ms': 200,
-        D/'mthp_recheck_budget_pct': 25, D/'mthp_split_min_samples': 1,
-        D/'mthp_split_max_hot_pct': 50, D/'mthp_split_min_cold_pct': 50,
-        D/'mthp_split_min_order': 0, D/'mthp_split_stream_exempt': 1,
-        D/'joint_stream_relax_mode': 2, D/'joint_task_stream_runs': 3,
-        D/'mthp_pmd_min_samples': args.pmd_min_samples,
-        D/'mthp_pmd_collision_pct': args.pmd_collision_pct,
-        D/'mthp_pmd_local_span': args.pmd_local_span,
-        D/'mthp_pmd_collapse_guard': 'Y' if args.pmd_collapse_guard else 'N',
-    }
-    for k, v in base_knobs.items():
-        if k.exists():
-            put(k, v)
-    meta = dict(
-        uname=os.uname().release,
-        args={k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
-        knobs=read_knobs(list(base_knobs.keys()) + [D/'effective_order_mask', D/'joint_cold_ro_swapcache', PC]),
-    )
-    (outdir / 'run_meta.json').write_text(json.dumps(meta, indent=2) + '\n')
-
-    rows, adc_all, cost_all = [], [], []
-    csv_path = outdir / 'sweep.csv'
-    write_header = not csv_path.exists()
-    try:
-        for max_kb in args.max_pages:
-            for policy in args.policies:
-                for rep in range(1, args.repeats + 1):
-                    row, adc_r, cost_r = run_one(args, max_kb, policy, rep, outdir)
-                    rows.append(row)
-                    adc_all.extend(adc_r)
-                    cost_all.extend(cost_r)
-                    with csv_path.open('a', newline='') as f:
-                        w = csv.DictWriter(f, fieldnames=list(row.keys()))
-                        if write_header:
-                            w.writeheader()
-                            write_header = False
-                        w.writerow(row)
-                        f.flush()
-    finally:
-        if (D/'retain_mthp_swapcache').exists():
-            put(D/'retain_mthp_swapcache', 'N')
-        if (D/'joint_cold_ro_swapcache').exists():
-            put(D/'joint_cold_ro_swapcache', 0)
-        if (D/'bypass_swapcache').exists():
-            put(D/'bypass_swapcache', 'Y')
-        if PC.exists():
-            put(PC, 3)
-
-    if args.breakdown and adc_all:
-        with (outdir / 'adc_breakdown.csv').open('w', newline='') as f:
-            w = csv.DictWriter(f, fieldnames=list(adc_all[0].keys()))
-            w.writeheader()
-            w.writerows(adc_all)
-    if args.breakdown and cost_all:
-        with (outdir / 'order_cost.csv').open('w', newline='') as f:
-            w = csv.DictWriter(f, fieldnames=list(cost_all[0].keys()))
-            w.writeheader()
-            w.writerows(cost_all)
-    print(f'Wrote {csv_path} ({len(rows)} rows)')
+    if (args.warmup_sec < 0 or args.test_sec <= 0 or args.keys < 2 or args.key_stddev <= 0
+            or args.data_size <= 0 or (args.membind is not None and args.membind < 0)
+            or not re.fullmatch(r'[0-9]+:[1-9][0-9]*', args.set_get_ratio)):
+        ap.error('invalid workload, need nonnegative SET and positive GET weights')
+    execute(args, run_one)
 
 
 if __name__ == '__main__':

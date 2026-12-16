@@ -66,12 +66,12 @@ copy_busybox_deps() {
     local target_root=$1
     local dep
 
-    cp /usr/bin/busybox "$target_root/bin/busybox"
+    cp "$(command -v busybox)" "$target_root/bin/busybox"
     while read -r dep; do
         [ -n "$dep" ] || continue
         mkdir -p "$target_root$(dirname "$dep")"
         cp "$dep" "$target_root$dep"
-    done < <(ldd /usr/bin/busybox | awk '{print $3}' | grep '^/' ; echo /lib64/ld-linux-x86-64.so.2)
+    done < <(ldd "$(command -v busybox)" | awk '{print $3}' | grep '^/' ; echo /lib64/ld-linux-x86-64.so.2)
 }
 
 link_busybox_applets() {

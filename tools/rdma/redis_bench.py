@@ -43,9 +43,6 @@ import time
 import zlib
 
 
-MASK64 = (1 << 64) - 1
-
-
 def log(msg):
     print(msg, flush=True)
 
@@ -132,15 +129,20 @@ class Redis:
         return self.read_response()
 
 
+def key_tag(key):
+    return int(key.rsplit(':', 1)[-1]).to_bytes(8, 'little')
+
+
 def load_dataset(redis, keys, template):
     pipeline = env_int("REDIS_LOAD_PIPELINE", 256)
     if pipeline < 1:
         pipeline = 1
+    body = template[8:]
     sent = 0
     while sent < len(keys):
         batch = keys[sent:sent + pipeline]
         for key in batch:
-            redis.send_command("SET", key, template)
+            redis.send_command("SET", key, key_tag(key)[:len(template)] + body)
         for _ in batch:
             redis.read_response()
         sent += len(batch)
@@ -148,9 +150,7 @@ def load_dataset(redis, keys, template):
 
 def scan_dataset(redis, keys, template, check, scan_chunk=0):
     expected = template[:scan_chunk] if scan_chunk > 0 else template
-    expected_crc = zlib.crc32(expected) & 0xffffffff
-    expected_sum = (len(keys) * expected_crc) & MASK64
-    seen_sum = 0
+    expected_crc = zlib.crc32(memoryview(expected)[8:]) if check else None
     errors = 0
     total_bytes = 0
     for key in keys:
@@ -165,10 +165,9 @@ def scan_dataset(redis, keys, template, check, scan_chunk=0):
             errors += 1
             continue
         total_bytes += len(value)
-        if check:
-            seen_sum = (seen_sum + (zlib.crc32(value) & 0xffffffff)) & MASK64
-    if check and seen_sum != expected_sum:
-        errors += 1
+        if check and (value[:8] != key_tag(key)[:len(value)] or
+                      zlib.crc32(memoryview(value)[8:]) != expected_crc):
+            errors += 1
     return total_bytes, errors
 
 

@@ -25,7 +25,7 @@ index 682b4cb..5e1a1aa 100644
  	benchmarks/bid.cc \
  	benchmarks/masstree/kvrandom.cc \
 diff --git a/benchmarks/bench.cc b/benchmarks/bench.cc
-index a1c12bb..8ba82a2 100644
+index a1c12bb..3c418d3 100644
 --- a/benchmarks/bench.cc
 +++ b/benchmarks/bench.cc
 @@ -1,3 +1,4 @@
@@ -40,30 +40,30 @@ index a1c12bb..8ba82a2 100644
 -          latency_numer_us += t.lap();
 +          const auto latency = t.lap();
 +          latency_numer_us += latency;
-+          commit_latencies.push_back(latency);
++          commit_latencies.add_ns(latency * 1000);
            backoff_shifts >>= 1;
          } else {
            ++ntxn_aborts;
-@@ -226,6 +229,7 @@ bench_runner::run()
- 
+@@ -227,6 +230,7 @@ bench_runner::run()
    const pair<uint64_t, uint64_t> mem_info_before = get_system_memory_info();
  
-+  tier1::ready();
    const vector<bench_worker *> workers = make_workers();
++  tier1::ready();
    ALWAYS_ASSERT(!workers.empty());
    for (vector<bench_worker *>::const_iterator it = workers.begin();
+        it != workers.end(); ++it)
 @@ -362,6 +366,17 @@ bench_runner::run()
  #endif
    }
  
-+  vector<uint64_t> latency;
++  tier1::LatencyHistogram latency;
 +  for (auto w : workers)
-+    latency.insert(latency.end(), w->commit_latencies.begin(), w->commit_latencies.end());
-+  ALWAYS_ASSERT(n_commits && latency.size() == n_commits);
-+  sort(latency.begin(), latency.end());
-+  printf("DONE ops_per_sec=%.4f run_sec=%.6f read_avg_us=%.3f read_p95_us=%lu "
-+         "read_p99_us=%lu checksum_errors=0\n", agg_nosync_throughput, elapsed_nosync_sec,
-+         avg_latency_us, latency[(n_commits-1)*95/100], latency[(n_commits-1)*99/100]);
++    latency.merge(w->commit_latencies);
++  ALWAYS_ASSERT(n_commits && latency.count == n_commits);
++  printf("DONE ops_per_sec=%.4f run_sec=%.6f read_avg_us=%.3f read_p95_us=%.3f "
++         "read_p99_us=%.3f ops=%llu checksum_errors=0\n", agg_nosync_throughput, elapsed_nosync_sec,
++         avg_latency_us, latency.percentile_us(95), latency.percentile_us(99),
++         (unsigned long long)n_commits);
 +  fflush(stdout);
 +  tier1::wait_signal();
 +
@@ -71,14 +71,18 @@ index a1c12bb..8ba82a2 100644
    cout << agg_throughput << " "
         << agg_persist_throughput << " "
 diff --git a/benchmarks/bench.h b/benchmarks/bench.h
-index 777cce0..892f70f 100644
+index 777cce0..48fae31 100644
 --- a/benchmarks/bench.h
 +++ b/benchmarks/bench.h
-@@ -122,6 +122,8 @@ public:
+@@ -1,2 +1,3 @@
++#include "tier1_bench.h"
+ #ifndef _NDB_BENCH_H_
+ #define _NDB_BENCH_H_
+@@ -122,6 +123,8 @@ public:
      txn_obj_buf.resize(db->sizeof_txn_object(txn_flags));
    }
  
-+  std::vector<uint64_t> commit_latencies;
++  tier1::LatencyHistogram commit_latencies;
 +
    virtual ~bench_worker() {}
  
@@ -117,7 +121,7 @@ index 0605654..229da50 100644
      db = new ndb_wrapper<transaction_proto2>(
          logfiles, assignments, !nofsync, do_compress, fake_writes);
 diff --git a/benchmarks/ycsb.cc b/benchmarks/ycsb.cc
-index 80313e1..c9de617 100644
+index 80313e1..3424ccc 100644
 --- a/benchmarks/ycsb.cc
 +++ b/benchmarks/ycsb.cc
 @@ -1,3 +1,4 @@
@@ -125,7 +129,7 @@ index 80313e1..c9de617 100644
  #include <iostream>
  #include <sstream>
  #include <vector>
-@@ -23,12 +24,12 @@ using namespace std;
+@@ -23,13 +24,34 @@ using namespace std;
  using namespace util;
  
  static size_t nkeys;
@@ -135,23 +139,72 @@ index 80313e1..c9de617 100644
  // [R, W, RMW, Scan]
  // we're missing remove for now
  // the default is a modification of YCSB "A" we made (80/20 R/W)
--static unsigned g_txn_workload_mix[] = { 80, 20, 0, 0 };
-+static unsigned g_txn_workload_mix[] = { 5, 0, 0, 95 };
+ static unsigned g_txn_workload_mix[] = { 80, 20, 0, 0 };
  
++// Each word carries the key and a tag identifying load, write or RMW.
++static string &fill_record(string &v, uint64_t key, uint64_t tag)
++{
++  v.resize(YCSBRecordSize);
++  const uint64_t word = key ^ (tag << 62);
++  for (size_t i = 0; i < v.size(); i += sizeof(word))
++    memcpy(&v[i], &word, sizeof(word));
++  return v;
++}
++
++static void check_record(const string &v, uint64_t key)
++{
++  ALWAYS_ASSERT(v.size() == YCSBRecordSize);
++  uint64_t word;
++  memcpy(&word, v.data(), sizeof(word));
++  ALWAYS_ASSERT((word ^ key) == 0 || (word ^ key) == (1ULL << 62) ||
++                (word ^ key) == (2ULL << 62));
++  for (size_t i = sizeof(word); i < v.size(); i += sizeof(word))
++    ALWAYS_ASSERT(!memcmp(v.data() + i, &word, sizeof(word)));
++}
++
  class ycsb_worker : public bench_worker {
  public:
-@@ -52,8 +53,9 @@ public:
+   ycsb_worker(unsigned int worker_id,
+@@ -52,8 +74,9 @@ public:
      void * const txn = db->new_txn(txn_flags, arena, txn_buf(), abstract_db::HINT_KV_GET_PUT);
      scoped_str_arena s_arena(arena);
      try {
 -      const uint64_t k = r.next() % nkeys;
 +      const uint64_t k = tier1::zipf_key(nkeys, [&] { return r.next_uniform(); });
        ALWAYS_ASSERT(tbl->get(txn, u64_varkey(k).str(obj_key0), obj_v));
-+      ALWAYS_ASSERT(obj_v.size() == YCSBRecordSize && !memcmp(obj_v.data(), &k, sizeof(k)));
++      check_record(obj_v, k);
        computation_n += obj_v.size();
        measure_txn_counters(txn, "txn_read");
        if (likely(db->commit_txn(txn)))
-@@ -119,13 +121,18 @@ public:
+@@ -76,7 +99,10 @@ public:
+     void * const txn = db->new_txn(txn_flags, arena, txn_buf(), abstract_db::HINT_KV_GET_PUT);
+     scoped_str_arena s_arena(arena);
+     try {
+-      tbl->put(txn, u64_varkey(r.next() % nkeys).str(str()), str().assign(YCSBRecordSize, 'b'));
++      const uint64_t key = tier1::zipf_key(nkeys, [&] { return r.next_uniform(); });
++      string &v = fill_record(str(), key, 1);
++      check_record(v, key);
++      tbl->put(txn, u64_varkey(key).str(str()), v);
+       measure_txn_counters(txn, "txn_write");
+       if (likely(db->commit_txn(txn)))
+         return txn_result(true, 0);
+@@ -98,10 +124,13 @@ public:
+     void * const txn = db->new_txn(txn_flags, arena, txn_buf(), abstract_db::HINT_KV_RMW);
+     scoped_str_arena s_arena(arena);
+     try {
+-      const uint64_t key = r.next() % nkeys;
++      const uint64_t key = tier1::zipf_key(nkeys, [&] { return r.next_uniform(); });
+       ALWAYS_ASSERT(tbl->get(txn, u64_varkey(key).str(obj_key0), obj_v));
+       computation_n += obj_v.size();
+-      tbl->put(txn, obj_key0, str().assign(YCSBRecordSize, 'c'));
++      check_record(obj_v, key);
++      string &v = fill_record(str(), key, 2);
++      check_record(v, key);
++      tbl->put(txn, obj_key0, v);
+       measure_txn_counters(txn, "txn_rmw");
+       if (likely(db->commit_txn(txn)))
+         return txn_result(true, 0);
+@@ -119,13 +148,18 @@ public:
  
    class worker_scan_callback : public abstract_ordered_index::scan_callback {
    public:
@@ -163,7 +216,7 @@ index 80313e1..c9de617 100644
      {
 +      const auto encoded = htobe64(expected);
 +      ALWAYS_ASSERT(len == sizeof(encoded) && !memcmp(key, &encoded, len));
-+      ALWAYS_ASSERT(value.size() == YCSBRecordSize && !memcmp(value.data(), &expected, sizeof(expected)));
++      check_record(value, expected);
 +      ++expected;
        n += value.size();
        return true;
@@ -172,7 +225,7 @@ index 80313e1..c9de617 100644
      size_t n;
    };
  
-@@ -134,12 +141,14 @@ public:
+@@ -134,12 +168,14 @@ public:
    {
      void * const txn = db->new_txn(txn_flags, arena, txn_buf(), abstract_db::HINT_KV_SCAN);
      scoped_str_arena s_arena(arena);
@@ -190,13 +243,13 @@ index 80313e1..c9de617 100644
        computation_n += c.n;
        measure_txn_counters(txn, "txn_scan");
        if (likely(db->commit_txn(txn)))
-@@ -249,7 +258,8 @@ ycsb_load_keyrange(
+@@ -249,7 +285,8 @@ ycsb_load_keyrange(
        for (size_t i = batchid * batchsize + keystart; i < rend; i++) {
          ALWAYS_ASSERT(i >= keystart && i < keyend);
          const string k = u64_varkey(i).str();
 -        const string v(YCSBRecordSize, 'a');
-+        string v(YCSBRecordSize, 'a');
-+        memcpy(&v[0], &i, sizeof(i));
++        string v;
++        fill_record(v, i, 0);
          tbl->insert(txn, k, v);
        }
        if (db->commit_txn(txn))

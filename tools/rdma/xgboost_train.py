@@ -33,7 +33,6 @@ XGB_EVAL_METRIC      metric reported in TRAIN (default auc).
 XGB_SEED             deterministic seed (default 42).
 """
 
-import ctypes
 import os
 import signal
 import sys
@@ -64,22 +63,6 @@ def env_float(name, default):
     except ValueError:
         log("invalid float %s=%s" % (name, val))
         sys.exit(2)
-
-
-def madvise_hugepage(arr):
-    """Best-effort MADV_HUGEPAGE on a numpy array."""
-    try:
-        libc = ctypes.CDLL(None, use_errno=True)
-        MADV_HUGEPAGE = 14  # x86-64 Linux
-        ptr = arr.ctypes.data
-        size = arr.nbytes
-        if libc.madvise(ctypes.c_void_p(ptr), ctypes.c_size_t(size),
-                        ctypes.c_int(MADV_HUGEPAGE)) != 0:
-            errno = ctypes.get_errno()
-            print("madvise(MADV_HUGEPAGE) failed: errno=%d size=%d" %
-                  (errno, size), file=sys.stderr)
-    except Exception as exc:  # noqa: BLE001 - best-effort hint only
-        print("madvise(MADV_HUGEPAGE) exception: %s" % exc, file=sys.stderr)
 
 
 def drop_file_cache(path):
@@ -115,8 +98,8 @@ def build_synthetic(rows, features):
     for col in range(features):
         x[:, col] = rng.randn(rows).astype(np.float32)
     y = ((x[:, 0] + x[:, 1] + x[:, 2]) > 0).astype(np.int32)
-    madvise_hugepage(x)
-    madvise_hugepage(y)
+    # DMatrix owns separate storage. A hugepage hint on these temporary
+    # NumPy arrays would only affect construction, not the training data.
     return x, y
 
 
