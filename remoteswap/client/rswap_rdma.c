@@ -1,5 +1,24 @@
 #include "rswap_rdma.h"
 
+static unsigned int read_depth = 1;
+
+static int set_read_depth(const char *val, const struct kernel_param *kp)
+{
+	unsigned int n;
+
+	if (kstrtouint(val, 0, &n) || !is_power_of_2(n) || n > 8)
+		return -EINVAL;
+	*(unsigned int *)kp->arg = n;
+	return 0;
+}
+
+static const struct kernel_param_ops read_depth_ops = {
+	.set = set_read_depth,
+	.get = param_get_uint,
+};
+module_param_cb(read_depth, &read_depth_ops, &read_depth, 0444);
+MODULE_PARM_DESC(read_depth, "requested in-flight READs per QP (1, 2, 4, 8)");
+
 /* Global vars */
 struct rdma_session_context rdma_session_global;
 int online_cores; // Control the parallelism
@@ -546,6 +565,9 @@ int rswap_connect_remote_memory_server(
 	struct rdma_session_context *rdma_session, int rdma_queue_inx)
 {
 	struct rdma_conn_param conn_param;
+	struct ib_qp_init_attr init = {};
+	struct ib_qp_attr attr = {};
+	unsigned int limit;
 	int ret;
 	struct rswap_rdma_queue *rdma_queue;
 	const struct ib_recv_wr *bad_wr;
@@ -553,7 +575,8 @@ int rswap_connect_remote_memory_server(
 	rdma_queue = &(rdma_session->rdma_queues[rdma_queue_inx]);
 	memset(&conn_param, 0, sizeof conn_param);
 	conn_param.responder_resources = 1;
-	conn_param.initiator_depth = 1;
+	limit = rdma_queue->qp->device->attrs.max_qp_init_rd_atom;
+	conn_param.initiator_depth = min(read_depth, limit);
 	conn_param.retry_count = 10;
 
 	atomic_inc(&rdma_queue->rdma_post_counter);
@@ -579,6 +602,17 @@ int rswap_connect_remote_memory_server(
 	}
 
 	drain_rdma_queue(rdma_queue);
+
+	/* The peer may grant fewer reads than requested. Query in process
+	 * context, after the connection has reached RTS.
+	 */
+	if (ib_query_qp(rdma_queue->qp, &attr, IB_QP_MAX_QP_RD_ATOMIC |
+			IB_QP_STATE, &init) || attr.qp_state != IB_QPS_RTS)
+		pr_warn("rswap: qp=%d read_depth unknown\n", rdma_queue_inx);
+	else
+		pr_info("rswap: qp=%d read_depth requested=%u sent=%u actual=%u\n",
+			rdma_queue_inx, read_depth, conn_param.initiator_depth,
+			attr.max_rd_atomic);
 
 err:
 	return ret;

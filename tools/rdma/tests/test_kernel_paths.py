@@ -28,7 +28,10 @@ def test_rdma_submission():
         int cpu;
     };
     struct rswap_io_context { int pending, status; };
-    enum rdma_queue_type { QP_STORE, QP_LOAD_SYNC };
+    enum rdma_queue_type { QP_STORE, QP_LOAD_SYNC, QP_LOAD_ASYNC };
+    #define READ_ONCE(x) (x)
+    #define min(x,y) ((x) < (y) ? (x) : (y))
+    static unsigned int read_wr_order = 9;
     static unsigned int max_order = 9, calls, drained, fail_at;
     static unsigned int expected_pages;
     static size_t expected_len;
@@ -45,7 +48,7 @@ def test_rdma_submission():
         unsigned long offset, struct page *page, size_t len, enum rdma_queue_type type)
     {
         assert(cpu == 0);
-        assert(type == QP_STORE || type == QP_LOAD_SYNC);
+        assert(type == QP_STORE || type == QP_LOAD_SYNC || type == QP_LOAD_ASYNC);
         assert(len == expected_len);
         assert(page->index == calls * (len / PAGE_SIZE));
         assert(offset == 1024 + page->index);
@@ -69,6 +72,8 @@ def test_rdma_submission():
         calls = drained = 0; fail_at = failure; in_pool = true;
         expected_pages = folio.nr_pages;
         expected_len = PAGE_SIZE << (base ? 0 : transfer);
+        if (!base && type != QP_STORE && read_wr_order < transfer)
+            expected_len = PAGE_SIZE << read_wr_order;
         int ret = rswap_submit_folio(&io, &ctx, type, base);
         if (transfer > order || transfer > max_order || transfer == 1) {
             assert(ret == -EINVAL && calls == 0);
@@ -85,7 +90,14 @@ def test_rdma_submission():
     }
     int main(void)
     {
-        for (unsigned int type = QP_STORE; type <= QP_LOAD_SYNC; type++) {
+        for (unsigned int type = QP_STORE; type <= QP_LOAD_ASYNC; type++) {
+            read_wr_order = 0;
+            run(4, 4, false, type, 0);
+            read_wr_order = 2;
+            run(4, 4, false, type, 0);
+            if (type != QP_STORE)
+                run(4, 4, false, type, 3);
+            read_wr_order = 9;
             run(9, 9, false, type, 0);   /* one 2 MiB WR */
             run(9, 4, false, type, 0);   /* 32 x 64 KiB */
             run(9, 0, false, type, 0);   /* 512 x 4 KiB */

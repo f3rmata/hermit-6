@@ -4,6 +4,7 @@
 
 struct context *global_rdma_ctx = NULL;
 int rdma_queue_count = 0;
+static unsigned int read_depth = 1;
 
 size_t region_num = 0;
 
@@ -46,13 +47,21 @@ int main(int argc, char *argv[]) {
   int mem_size_in_gb;
   uint16_t port = 0;
 
-  if (argc < 5) {
+  if (argc < 5 || argc > 6) {
     printf(
-        "Usage: %s <ip> <port> <memory size in GB> <#(cores) on CPU server>\n",
+        "Usage: %s <ip> <port> <memory size in GB> <#(cores) on CPU server> [read_depth]\n",
         argv[0]);
     exit(-1);
   }
   char *endptr = NULL;
+  if (argc == 6) {
+    long depth = strtol(argv[5], &endptr, 10);
+    if (*endptr || (depth != 1 && depth != 2 && depth != 4 && depth != 8)) {
+      fprintf(stderr, "Invalid read_depth (expected 1, 2, 4 or 8).\n");
+      return EXIT_FAILURE;
+    }
+    read_depth = depth;
+  }
   long port_val = strtol(argv[2], &endptr, 10);
   if (!argv[2][0] || *endptr != '\0' || port_val < 1 || port_val > 65535) {
     fprintf(stderr, "Invalid port '%s' (expected 1..65535).\n", argv[2]);
@@ -211,7 +220,8 @@ int on_cm_event(struct rdma_cm_event *event) {
 
   if (event->event == RDMA_CM_EVENT_CONNECT_REQUEST) {
     print_debug(stderr, "Get RDMA_CM_EVENT_CONNECT_REQUEST\n");
-    r = on_connect_request(event->id);
+    // The CM presents the peer's initiator depth as our responder resources.
+    r = on_connect_request(event->id, event->param.conn.responder_resources);
   } else if (event->event == RDMA_CM_EVENT_ESTABLISHED) {
     print_debug(stderr, "Get RDMA_CM_EVENT_ESTABLISHED\n");
     r = rdma_connected(rdma_queue);
@@ -228,8 +238,9 @@ int on_cm_event(struct rdma_cm_event *event) {
 /**
  * Get a cm_event : RDMA_CM_EVENT_CONNECT_REQUEST, response it.
  */
-int on_connect_request(struct rdma_cm_id *id) {
+int on_connect_request(struct rdma_cm_id *id, uint8_t requested) {
   struct rdma_conn_param cm_params;
+  struct ibv_device_attr dev = {};
   struct rswap_rdma_queue *rdma_queue;
 
   rdma_queue = &(global_rdma_ctx->rdma_queues[rdma_queue_count]);
@@ -242,6 +253,11 @@ int on_connect_request(struct rdma_cm_id *id) {
           rdma_queue_count - 1);
   build_connection(rdma_queue);
   build_params(&cm_params);
+  TEST_NZ(ibv_query_device(id->verbs, &dev));
+  unsigned int granted = requested < read_depth ? requested : read_depth;
+  if (dev.max_qp_rd_atom < (int)granted)
+    granted = dev.max_qp_rd_atom;
+  cm_params.responder_resources = granted;
   TEST_NZ(rdma_accept(id, &cm_params));
 
   rdma_queue->connected = 1;
@@ -382,7 +398,7 @@ void post_receives(struct rswap_rdma_queue *rdma_queue) {
 void build_params(struct rdma_conn_param *params) {
   memset(params, 0, sizeof(*params));
 
-  params->initiator_depth = params->responder_resources = 1;
+  params->initiator_depth = 1;
   params->rnr_retry_count = 7; /* infinite retry */
 }
 
@@ -443,6 +459,11 @@ void handle_cqe(struct ibv_wc *wc) {
  *  2) Send the free size of this server immediately.
  */
 int rdma_connected(struct rswap_rdma_queue *rdma_queue) {
+  struct ibv_qp_attr attr = {};
+  struct ibv_qp_init_attr init = {};
+  TEST_NZ(ibv_query_qp(rdma_queue->qp, &attr, IBV_QP_MAX_DEST_RD_ATOMIC, &init));
+  fprintf(stderr, "rswap: qp=%d read_depth limit=%u responder=%u\n",
+          rdma_queue->q_index, read_depth, attr.max_dest_rd_atomic);
   int i;
   int ret = 0;
   bool succ = true;

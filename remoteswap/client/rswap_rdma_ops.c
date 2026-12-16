@@ -70,6 +70,26 @@ static unsigned int max_order = PMD_ORDER;
 module_param(max_order, uint, 0444);
 MODULE_PARM_DESC(max_order, "maximum folio order for one RDMA WR");
 
+/* Snapshot once per submission. Do not change the advertised folio mask. */
+static unsigned int read_wr_order = PMD_ORDER;
+
+static int set_read_wr_order(const char *val, const struct kernel_param *kp)
+{
+	unsigned int order;
+
+	if (kstrtouint(val, 0, &order) || order == 1 || order > PMD_ORDER)
+		return -EINVAL;
+	WRITE_ONCE(*(unsigned int *)kp->arg, order);
+	return 0;
+}
+
+static const struct kernel_param_ops read_wr_order_ops = {
+	.set = set_read_wr_order,
+	.get = param_get_uint,
+};
+module_param_cb(read_wr_order, &read_wr_order_ops, &read_wr_order, 0644);
+MODULE_PARM_DESC(read_wr_order, "maximum pages per READ WR as log2 (0, 2..9)");
+
 static int rswap_process_cq(struct rswap_rdma_queue *rdma_queue, int budget)
 {
 	int completed;
@@ -395,6 +415,7 @@ static int rswap_submit_folio(struct hermit_io *io,
 			      enum rdma_queue_type type, bool base_pages)
 {
 	unsigned int i, nr_pages = folio_nr_pages(io->folio);
+	unsigned int order = base_pages ? 0 : io->transfer_order;
 	int ret;
 
 	if (!rswap_extent_in_pool(io->remote_offset, nr_pages))
@@ -404,8 +425,10 @@ static int rswap_submit_folio(struct hermit_io *io,
 	    io->transfer_order > max_order || io->transfer_order == 1)
 		return -EINVAL;
 
-	for (i = 0; i < nr_pages; i += 1U << (base_pages ? 0 : io->transfer_order)) {
-		size_t len = PAGE_SIZE << (base_pages ? 0 : io->transfer_order);
+	if (type != QP_STORE)
+		order = min(order, READ_ONCE(read_wr_order));
+	for (i = 0; i < nr_pages; i += 1U << order) {
+		size_t len = PAGE_SIZE << order;
 
 		ret = rswap_rdma_send(ctx, io->cpu, io->remote_offset + i,
 				      folio_page(io->folio, i), len, type);
@@ -592,9 +615,11 @@ static int rswap_backend_submit_batch(struct hermit_batch *batch)
 	if (IS_ERR(ctx))
 		return PTR_ERR(ctx);
 	limit = min_t(unsigned int, HERMIT_BATCH_MAX, ctx->queue->max_send_sge);
-	if (!batch->write)
+	if (!batch->write) {
 		limit = min_t(unsigned int, limit,
 			rdma_session_global.rdma_dev->dev->attrs.max_sge_rd);
+		limit = min(limit, 1U << READ_ONCE(read_wr_order));
+	}
 	limit = clamp_t(unsigned int, limit, 1, 1U << max_order);
 	for (i = 0; i < batch->nr; i += nr) {
 		unsigned long boundary = 1UL << (CHUNK_SHIFT - PAGE_SHIFT);

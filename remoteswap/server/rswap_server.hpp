@@ -112,7 +112,7 @@ void die(const char *reason);
  * Declare functions
  */
 int on_cm_event(struct rdma_cm_event *event);
-int on_connect_request(struct rdma_cm_id *id);
+int on_connect_request(struct rdma_cm_id *id, uint8_t requested);
 int rdma_connected(struct rswap_rdma_queue *rdma_queue);
 int on_disconnect(struct rswap_rdma_queue *rdma_queue);
 
